@@ -6,6 +6,7 @@ from collections.abc import Callable
 import inspect
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -51,6 +52,16 @@ _FRAMES_COLUMNS: list[str] = [
 ]
 
 _MAX_CONSECUTIVE_FAILURES = 15
+
+
+class AnalysisCancelled(Exception):
+    """ユーザーの中止要求により解析が中断されたことを表す例外。"""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    """中止イベントがセットされていれば AnalysisCancelled を送出する。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise AnalysisCancelled("解析が中止されました。")
 
 
 def _emit_progress(
@@ -99,6 +110,7 @@ def run_analysis(
     debug_video: bool = False,
     progress: Callable[[int, int], None] | Callable[[int, int, str], None] | None = None,
     hud_video: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """動画全体を 2 パス方式で解析し、CSV・グラフ（および任意で動画）を出力する。
 
@@ -124,6 +136,8 @@ def run_analysis(
             ``progress(done, total, stage)`` に対応。100 フレームごとと各パス完了時に呼ばれる。
         hud_video: True の場合、定規・区分マーカー・状態パネル・ミニグラフを重ねた
             HUD 動画 ``hud.mp4`` を H.264 形式で出力する。
+        cancel_event: 中止要求を受け取るイベント。セットされた場合、処理中のフレームで
+            中断して :class:`AnalysisCancelled` を送出する。
 
     Returns:
         ``(frames_df, summary_df)`` のタプル。
@@ -133,7 +147,9 @@ def run_analysis(
         RuntimeError: 動画の読み込みや動画の書き出しに失敗した場合。
         ValueError: 区間設定などのパラメータが不正な場合。
         NotImplementedError: 未実装の区間モード（``green`` など）が指定された場合。
+        AnalysisCancelled: ``cancel_event`` がセットされて解析が中断された場合。
     """
+    _check_cancelled(cancel_event)
     out_path = Path(out_dir)
 
     det_cfg = cfg.get("detection", {})
@@ -175,6 +191,7 @@ def run_analysis(
 
         # 先頭から順に読み込む（シークしない）
         while True:
+            _check_cancelled(cancel_event)
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
@@ -262,6 +279,7 @@ def run_analysis(
         cap.release()
 
     # 実フレーム数に基づいて区間を確定し、各フレームへ区間名を割り当てる
+    _check_cancelled(cancel_event)
     sections = compute_sections(cfg, actual_frame_count, fps)
     for rec in records:
         rec["section"] = section_of(int(rec["frame"]), sections)
@@ -318,6 +336,7 @@ def run_analysis(
             last_reported_p2: tuple[int, int] | None = None
 
             while write_idx < actual_frame_count:
+                _check_cancelled(cancel_event)
                 ret, frame = cap2.read()
                 if not ret or frame is None:
                     break
@@ -362,6 +381,7 @@ def run_analysis(
             if hud_writer is not None:
                 hud_writer.close(commit=completed)
 
+    _check_cancelled(cancel_event)
     summary_df = summarize(frames_df, sections, cfg, fps)
     write_outputs(frames_df, summary_df, sections, cfg, out_path)
 
