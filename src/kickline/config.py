@@ -41,6 +41,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_brightness": 120,
         "max_saturation": 90,
     },
+    "postfilter": {
+        "enabled": True,
+        "half_window": 4,
+        "max_dev_cm": 4.0,
+        "max_rate_cm_per_frame": 3.0,
+        "max_gap_frames": 15,
+        "short_run_frames": 5,
+        "min_run_frames": 3,
+        "width_window": 30,
+        "width_ratio_range": [0.6, 1.6],
+    },
     "section": {
         "mode": "whole",
         "manual": [],

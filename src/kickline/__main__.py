@@ -155,6 +155,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="HUD を重ねた動画 hud.mp4 を出力する",
     )
+    analyze_parser.add_argument(
+        "--no-postfilter",
+        action="store_true",
+        help="時間方向の整合性チェックによる誤検出除去（後処理フィルタ）を無効化する",
+    )
 
     # detect-test サブコマンド
     detect_test_parser = subparsers.add_parser(
@@ -313,6 +318,7 @@ def _cmd_analyze(
     out_dir: str | None,
     debug_video: bool,
     hud_video: bool = False,
+    no_postfilter: bool = False,
 ) -> int:
     """走行動画全体を解析し、CSV・グラフ（および任意で確認用・HUD 動画）を出力する。"""
     try:
@@ -325,6 +331,9 @@ def _cmd_analyze(
         print(f"設定ファイル読み込みエラー: {exc}", file=sys.stderr)
         return 1
 
+    if no_postfilter:
+        cfg.setdefault("postfilter", {})["enabled"] = False
+
     try:
         resolved_video = resolve_path(video_path)
     except FileNotFoundError as exc:
@@ -336,11 +345,11 @@ def _cmd_analyze(
     else:
         out_path = Path(out_dir)
 
-    def _on_progress(done: int, total: int) -> None:
-        print(f"処理中: {done}/{total} フレーム", flush=True)
+    def _on_progress(done: int, total: int, stage: str = "検出") -> None:
+        print(f"[{stage}] 処理中: {done}/{total} フレーム", flush=True)
 
     try:
-        _, summary_df = run_analysis(
+        frames_df, summary_df = run_analysis(
             video_path=resolved_video,
             cfg=cfg,
             out_dir=out_path,
@@ -358,7 +367,20 @@ def _cmd_analyze(
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
 
+    if "reject_reason" in frames_df.columns and len(frames_df) > 0:
+        reasons = frames_df["reject_reason"].fillna("").astype(str).str.strip()
+        n_jump = int((reasons == "jump").sum())
+        n_width = int((reasons == "width").sum())
+        n_isolated = int((reasons == "isolated").sum())
+        n_rejected_total = int((reasons != "").sum())
+    else:
+        n_jump = n_width = n_isolated = n_rejected_total = 0
+
     print(f"出力先: {out_path}")
+    print(
+        f"後処理で除去: {n_rejected_total} フレーム"
+        f"（jump {n_jump}, width {n_width}, isolated {n_isolated}）"
+    )
     labels = bin_labels(cfg.get("bins_tire", [-2, -1, 0, 1, 2]))
     if len(summary_df) == 0:
         print("サマリー: 対象区間なし")
@@ -707,7 +729,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "analyze":
         return _cmd_analyze(
-            args.video, args.config, args.out, args.debug_video, args.hud
+            args.video,
+            args.config,
+            args.out,
+            args.debug_video,
+            args.hud,
+            args.no_postfilter,
         )
 
     if args.command == "calibrate":

@@ -174,6 +174,7 @@ def summarize(
         "end_s",
         "n_frames",
         "n_detected",
+        "n_rejected",
         "detection_rate_pct",
         "offset_cm_mean",
         "offset_cm_std",
@@ -203,6 +204,11 @@ def summarize(
         n_frames = int(len(sub))
         det = sub[sub["detected"] == 1] if n_frames > 0 else sub
         n_detected = int(len(det))
+        if n_frames > 0 and "reject_reason" in sub.columns:
+            reasons = sub["reject_reason"].fillna("").astype(str).str.strip()
+            n_rejected = int((reasons != "").sum())
+        else:
+            n_rejected = 0
         detection_rate_pct = (
             round(100.0 * n_detected / n_frames, 1) if n_frames > 0 else 0.0
         )
@@ -242,6 +248,7 @@ def summarize(
             "end_s": end_s,
             "n_frames": n_frames,
             "n_detected": n_detected,
+            "n_rejected": n_rejected,
             "detection_rate_pct": detection_rate_pct,
             "offset_cm_mean": offset_mean,
             "offset_cm_std": offset_std,
@@ -465,6 +472,8 @@ def write_outputs(
         "angle_deg",
         "offset_cm_smooth",
         "confidence",
+        "raw_offset_cm",
+        "width_px",
     ]
     for col in round_cols:
         if col in frames_out.columns:

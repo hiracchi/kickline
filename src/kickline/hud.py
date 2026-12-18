@@ -263,11 +263,12 @@ class HudRenderer:
     - ``bins_tire`` に基づくタイヤ幅区分マーカー（緑/黄/赤の境界と ``+1T``, ``-2T`` 等のラベル）
     - 車体中心線（シアン）と検出白線の中心線・左右端（マゼンタ系）
     - 基準 x から白線中心 x へのズレ矢印と数値ラベル（区分色）
-    - 左上の状態パネル（時刻・フレーム番号・区間・角度・信頼度・未検出時 LOST）
+    - 左上の状態パネル（時刻・フレーム番号・区間・角度・信頼度・未検出時 LOST / 除去時 REJECTED）
     - 右下のミニグラフ（直近 5 秒の平滑化横ズレ推移）
 
     Note:
-        単一パス処理で ``row["offset_cm_smooth"]`` が未設定（None または NaN）の場合は、
+        2 パス処理などで ``row["offset_cm_smooth"]`` に確定済みの平滑化値が渡された場合は
+        その値をミニグラフの履歴に使用する。未設定（None または NaN）の場合は、
         ``detection.smooth_window`` と同じ窓幅による「過去のみの移動中央値」を
         内部バッファで計算してミニグラフの値を近似する（未来フレームは参照しない）。
     """
@@ -746,8 +747,9 @@ class HudRenderer:
         angle_deg: float | None,
         confidence: float,
         is_detected: bool,
+        reject_reason: str = "",
     ) -> None:
-        """左上の状態パネル（時刻・フレーム・区間・角度・信頼度・LOST 表示）を描画する。"""
+        """左上の状態パネル（時刻・フレーム・区間・角度・信頼度・LOST / REJECTED 表示）を描画する。"""
         h, w = canvas.shape[:2]
 
         angle_str = (
@@ -773,6 +775,26 @@ class HudRenderer:
             if tw > max_tw:
                 max_tw = tw
 
+        status_text = ""
+        status_scale = 1.25
+        status_thickness = 3
+        status_outline = 3
+        status_color = _COLOR_RED
+        if not is_detected:
+            if reject_reason:
+                status_text = f"REJECTED ({reject_reason})"
+                status_scale = 0.80
+                status_thickness = 2
+                status_outline = 2
+                status_color = _COLOR_YELLOW
+            else:
+                status_text = "LOST"
+            (stw, _), _ = cv2.getTextSize(
+                status_text, _FONT, status_scale, status_thickness
+            )
+            if stw > max_tw:
+                max_tw = stw
+
         x1, y1 = 12, 12
         box_w = min(w - 24, max(280, max_tw + pad_x * 2))
         box_h = pad_y * 2 + line_step * len(lines)
@@ -791,17 +813,17 @@ class HudRenderer:
                     canvas, txt, (x1 + pad_x, ty), font_scale, _COLOR_WHITE, thickness=1
                 )
 
-        if not is_detected:
+        if not is_detected and status_text:
             lost_y = y1 + pad_y + line_step * len(lines) + 32
             if lost_y < h - 4:
                 _put_text_outlined(
                     canvas,
-                    "LOST",
+                    status_text,
                     (x1 + pad_x, lost_y),
-                    1.25,
-                    _COLOR_RED,
-                    thickness=3,
-                    outline_extra=3,
+                    status_scale,
+                    status_color,
+                    thickness=status_thickness,
+                    outline_extra=status_outline,
                 )
 
     def _update_history(
@@ -837,6 +859,7 @@ class HudRenderer:
         canvas: np.ndarray,
         time_s: float,
         current_val: float | None,
+        reject_reason: str = "",
     ) -> None:
         """右下に直近 5 秒の横ズレ推移ミニグラフ（約 360x140px）を描画する。"""
         h, w = canvas.shape[:2]
@@ -866,6 +889,9 @@ class HudRenderer:
         if current_val is not None:
             val_txt = f"{current_val:+.1f} cm"
             val_color = self._zone_color(current_val / self.tire_width_cm)
+        elif reject_reason:
+            val_txt = f"REJECTED ({reject_reason})"
+            val_color = _COLOR_YELLOW
         else:
             val_txt = "LOST"
             val_color = _COLOR_RED
@@ -978,7 +1004,8 @@ class HudRenderer:
             result: :func:`kickline.detect.detect_line` の検出結果。
             meas: :func:`kickline.detect.measure` の計測辞書。
             row: ``frames_df`` の 1 行相当の辞書（``time_s``, ``frame``, ``section``,
-                ``offset_cm``, ``offset_cm_smooth``, ``confidence``, ``detected``）。
+                ``offset_cm``, ``offset_cm_smooth``, ``confidence``, ``detected``,
+                および任意の ``reject_reason``）。
 
         Returns:
             HUD を重畳した BGR 画像（``calibration.image_size`` 解像度）。
@@ -1029,6 +1056,16 @@ class HudRenderer:
 
         section_label = self._format_section_label(row.get("section", ""))
 
+        raw_reason = row.get("reject_reason", "")
+        if raw_reason is None or (
+            isinstance(raw_reason, float) and not math.isfinite(raw_reason)
+        ):
+            reject_reason = ""
+        else:
+            reason_str = str(raw_reason).strip()
+            reject_reason = reason_str if _is_printable_ascii(reason_str) else ""
+        active_reject_reason = reject_reason if not is_detected else ""
+
         # レイヤー順に描画（基準線・白線 → 定規・区分マーカー → ズレ矢印 → 状態パネル → ミニグラフ）
         self._draw_centerlines(canvas, result, is_detected)
         self._draw_ruler_and_markers(canvas)
@@ -1041,6 +1078,7 @@ class HudRenderer:
             angle_deg=angle_deg,
             confidence=confidence,
             is_detected=is_detected,
+            reject_reason=active_reject_reason,
         )
         current_plot_val = self._update_history(
             time_s=time_s,
@@ -1048,6 +1086,11 @@ class HudRenderer:
             offset_cm=offset_cm,
             offset_cm_smooth=offset_cm_smooth,
         )
-        self._draw_minigraph(canvas, time_s=time_s, current_val=current_plot_val)
+        self._draw_minigraph(
+            canvas,
+            time_s=time_s,
+            current_val=current_plot_val,
+            reject_reason=active_reject_reason,
+        )
 
         return canvas

@@ -192,3 +192,22 @@ def test_write_outputs_creates_files(tmp_path: Path) -> None:
 
     loaded_summary = pd.read_csv(summary_csv, encoding="utf-8-sig")
     assert list(loaded_summary["section"]) == ["区間1", "区間2"]
+    assert "n_rejected" in loaded_summary.columns
+
+
+def test_summarize_counts_n_rejected() -> None:
+    """区間ごとの後処理除去数（n_rejected）が正しく集計されること。"""
+    frames_df = _make_sample_frames()
+    reasons = [""] * len(frames_df)
+    reasons[8] = "jump"
+    reasons[9] = "width"
+    frames_df["reject_reason"] = reasons
+
+    sections = [
+        Section(name="区間1", start_frame=0, end_frame=10),
+        Section(name="区間2", start_frame=10, end_frame=20),
+    ]
+    cfg = {"tire_width_cm": 10.0, "bins_tire": [-2, -1, 0, 1, 2]}
+    summary_df = summarize(frames_df, sections, cfg, fps=10.0)
+
+    assert list(summary_df["n_rejected"]) == [2, 0]

@@ -148,6 +148,39 @@ def test_hud_render_detected_and_lost() -> None:
     assert np.array_equal(frame, original)
 
 
+def test_hud_render_rejected_displays_reason() -> None:
+    """後処理で除去されたフレームは LOST ではなく REJECTED (<理由>) として描画されること。"""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    frame = _make_blank_frame(1280, 720)
+    lost_res = _make_lost_result()
+    lost_meas = measure(lost_res, cfg)
+
+    renderer_lost = HudRenderer(cfg, fps=30.0)
+    row_lost = {
+        "frame": 10,
+        "time_s": 10 / 30.0,
+        "section": "全体",
+        "offset_cm": np.nan,
+        "offset_cm_smooth": np.nan,
+        "confidence": 0.53,
+        "detected": 0,
+        "reject_reason": "",
+    }
+    out_lost = renderer_lost.render(frame, lost_res, lost_meas, row_lost)
+
+    renderer_rej = HudRenderer(cfg, fps=30.0)
+    row_rej = {
+        **row_lost,
+        "reject_reason": "jump",
+    }
+    out_rej = renderer_rej.render(frame, lost_res, lost_meas, row_rej)
+
+    assert out_rej.shape == frame.shape
+    assert out_rej.dtype == np.uint8
+    # 左上状態パネル領域が LOST と異なる描画（REJECTED (jump)）になっていること
+    assert not np.array_equal(out_lost[12:180, 12:340], out_rej[12:180, 12:340])
+
+
 def test_hud_render_custom_bins_and_section_labels() -> None:
     """カスタム bins_tire と日本語/ASCII 混在区間名で正しく動作すること。"""
     cfg = copy.deepcopy(DEFAULT_CONFIG)

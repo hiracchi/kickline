@@ -55,6 +55,27 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 5. **信頼度**：白線の幅の妥当性、当てはまりの残差、有効な行の数から 0〜1 の値を出す。
    しきい値未満のフレームは「検出失敗」として数値を空欄にする。
 6. **平滑化（任意）**：移動中央値でノイズを抑えた値も別の列として出力する。
+7. **後処理（時間方向の整合性）**：全フレームの検出結果（未来のフレームを含む）を参照し、`detected == 1` が連続するフレーム群（run）を単位として以下の 3 段階の判定を「run 単位」→「run 内スパイク」→「幅補助」の順に 1 パスで適用して誤検出を除去する（除去後の再判定は行わない）。
+   - **a. run 単位の整合性・孤立判定（`jump` / `isolated`）**：各 run について前方向・後方向に `max_gap_frames`（既定 `15`）以内で最も近い run 外の検出済みフレームを探し、run 側の端フレームとの値差 `|Δ|` とフレーム間隔 `g` から許容量 `allow = max_dev_cm + max_rate_cm_per_frame * g`（既定 `4.0 + 3.0 * g`）を計算する。
+     - 比較対象が両側にあり、両側とも `|Δ| > allow` なら run 全体を `jump` で除去する。また、`short_run_frames` 以下の短い run が前後両方から同じ向きに飛び出し、両側とも `max(max_dev_cm, max_rate_cm_per_frame * g)` を超える往復スパイクも `jump` として除去する。
+     - 比較対象が片側だけなら、run 長が `short_run_frames`（既定 `5`）以下かつその側で `|Δ| > allow` のとき run 全体を `jump` で除去する（長い run は片側だけの不一致では除去しない）。
+     - 比較対象がどちらにもなく run 長が `min_run_frames`（既定 `3`）未満なら run 全体を `isolated` で除去する。
+   - **b. run 内部のスパイク判定（`jump`）**：長さ 3 以上の run 内の各フレームについて、同じ run 内の前後 `half_window`（既定 `4`）フレーム（自分を除く）の `offset_cm` 中央値との差が `max_dev_cm` を超え、かつ同じ run 内の直前・直後（端フレームは存在する隣接側）のフレームとの差も `max_dev_cm` を超えるとき `jump` で除去する。
+   - **c. 白線幅の補助判定（`width`）**：幅異常単独では除去しない。前後 `width_window`（既定 `30`）フレーム内の検出済みフレームの `width_px` 中央値に対し、比が `width_ratio_range`（既定 `[0.6, 1.6]`）の範囲外であり、かつ上記 a または b の判定で `|Δ|` が許容量の半分（`allow / 2` または `max_dev_cm / 2`）を超える場合に限り `width` で除去する（幅の異常は判定しきい値を半分にする補助条件として機能する）。
+   - 除去されたフレームは `detected = 0`、`line_x_px` / `offset_cm` / `offset_tire` / `angle_deg` を空欄（NaN）とし、`reject_reason` 列に理由（`"jump"` / `"isolated"` / `"width"`、該当なしは空文字）、`raw_offset_cm` 列に除去前の横ズレ値を残す。最後に `offset_cm_smooth` を再計算する。
+   - パラメータ（`config.json` の `postfilter`）：
+
+     | パラメータ | 既定値 | 内容 |
+     |---|---|---|
+     | `enabled` | `true` | 後処理フィルタの有効／無効（`--no-postfilter` で無効化可） |
+     | `half_window` | `4` | run 内スパイク判定で参照する前後フレーム数 |
+     | `max_dev_cm` | `4.0` | 基本の許容差 [cm] |
+     | `max_rate_cm_per_frame` | `3.0` | run 間比較のフレーム間隔 1 フレームあたりの許容変化量 [cm/frame] |
+     | `max_gap_frames` | `15` | run の前後比較対象を探索する最大フレーム間隔 |
+     | `short_run_frames` | `5` | 片側比較での除去および往復スパイク判定の対象とする最大 run 長 |
+     | `min_run_frames` | `3` | 前後に比較対象がない孤立 run を除去対象とする最小長（未満が対象） |
+     | `width_window` | `30` | 幅異常の補助判定で参照する前後フレーム数 |
+     | `width_ratio_range` | `[0.6, 1.6]` | 幅異常の補助判定で正常とみなす中央値比の範囲 |
 
 ## 6. 区間
 
@@ -83,11 +104,14 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 | angle_deg | 角度（概算）[deg] |
 | offset_cm_smooth | 平滑化した横ズレ [cm] |
 | confidence | 検出の信頼度 0〜1 |
-| detected | 検出成功なら 1、失敗なら 0 |
+| detected | 検出成功なら 1、失敗または後処理除去なら 0 |
+| reject_reason | 後処理による除去理由（`jump` / `width` / `isolated`、該当なしは空文字） |
+| raw_offset_cm | 後処理除去前の横ズレ [cm]（未検出は空欄） |
+| width_px | 計測された白線幅 [px]（未検出は空欄） |
 
 ### 7.2 `summary.csv`（区間ごと）
 
-- 有効フレーム数、検出率、横ズレの平均・標準偏差・最大・最小、角度の平均・標準偏差
+- 有効フレーム数、後処理除去フレーム数（`n_rejected`）、検出率、横ズレの平均・標準偏差・最大・最小、角度の平均・標準偏差
 - タイヤ個数換算の区分ごとの割合 [%]：
   `≤-2` / `-2〜-1` / `-1〜0` / `0〜+1` / `+1〜+2` / `≥+2`
   （区分の境界は設定で変更できる）
@@ -104,8 +128,8 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
   - **b. 区分マーカー**：`tire_width_cm` と `bins_tire` の設定値に従い、各境界位置（既定は ±1 本・±2 本）に色付きの縦マーカーとラベル（`+1T`, `-2T` 等）を描画する。`|v| < 1` 本：緑、1〜2 本：黄、2 本以上：赤の境界を示す。
   - **c. 基準線と白線**：車体中心線（シアン、`body_centerline` の 2 点を通る線）と、検出した白線の中心線（マゼンタ）および左右端（中心線を ±`width_px/2` 平行移動した細線）。マスク多角形は描画しない。
   - **d. ズレの矢印**：計測ライン上で `ref_x` から白線中心 `x` への矢印と数値ラベル（例：`+3.2 cm / +0.32 T`）。矢印とラベルの色は区分（緑/黄/赤）に従う。
-  - **e. 状態パネル（左上、半透明黒背景）**：時刻・フレーム番号（`t=... s  frame=...`）、区間（`section: ...`、非 ASCII 区間名は `section 1` のように番号表示）、角度概算（`angle: +2.4 deg (approx)`）、信頼度（`conf: 0.95`）。未検出フレームでは大きく `LOST` を表示し、ズレ表示は直前値を薄く控えめに表示（直前値がなければ非表示）。
-  - **f. ミニグラフ（右下、半透明黒背景、約 360×140px）**：直近 5 秒間の横ズレ推移（単一パス時は同じ窓幅の「過去のみの移動中央値」で平滑化を近似）。縦軸は `±(2.5 * tire_width_cm)` 程度（`bins_tire` に連動）で固定し、`0` および区分境界（既定は ±1T, ±2T）に横線、現在値に点を描画。未検出区間は線を途切れさせる。
+  - **e. 状態パネル（左上、半透明黒背景）**：時刻・フレーム番号（`t=... s  frame=...`）、区間（`section: ...`、非 ASCII 区間名は `section 1` のように番号表示）、角度概算（`angle: +2.4 deg (approx)`）、信頼度（`conf: 0.95`）。未検出フレームでは大きく `LOST` を表示し、後処理で除去されたフレームでは `REJECTED (<理由>)` を表示する。ズレ表示は直前値を薄く控えめに表示（直前値がなければ非表示）。
+  - **f. ミニグラフ（右下、半透明黒背景、約 360×140px）**：直近 5 秒間の横ズレ推移（2 パス処理により確定済みの `offset_cm_smooth` を使用し、過去 5 秒のみ表示）。縦軸は `±(2.5 * tire_width_cm)` 程度（`bins_tire` に連動）で固定し、`0` および区分境界（既定は ±1T, ±2T）に横線、現在値に点を描画。未検出・除去区間は線を途切れさせる。
 - **`debug.mp4`（`--debug-video`）**：検出した白線、計測ライン、基準線、マスク領域、基本数値を重ねて描画した確認用動画（H.264、音声なし）。
 
 ## 8. 設定ファイル（`config.json`）
@@ -122,6 +146,17 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
   "tire_width_cm": 10.0,
   "roi": { "half_height_px": 60, "mask_rects": [] },
   "detection": { "min_confidence": 0.5, "smooth_window": 5 },
+  "postfilter": {
+    "enabled": true,
+    "half_window": 4,
+    "max_dev_cm": 4.0,
+    "max_rate_cm_per_frame": 3.0,
+    "max_gap_frames": 15,
+    "short_run_frames": 5,
+    "min_run_frames": 3,
+    "width_window": 30,
+    "width_ratio_range": [0.6, 1.6]
+  },
   "section": { "mode": "whole", "manual": [] },
   "bins_tire": [-2, -1, 0, 1, 2]
 }
@@ -149,7 +184,7 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 
 ```
 kickline calibrate --image 寸法基準.png --video 走行.MP4 --config config.json
-kickline analyze   --video 走行.MP4 --config config.json [--hud] [--debug-video]
+kickline analyze   --video 走行.MP4 --config config.json [--hud] [--debug-video] [--no-postfilter]
 ```
 
 ## 11. 構成案
@@ -164,6 +199,7 @@ for_yokoi/
     ├── io_utils.py      # 動画の読み込み（Unicode のパス対策）
     ├── calibration.py   # 縮尺・車体中心線
     ├── detect.py        # 白線の検出と直線の当てはめ
+    ├── postfilter.py    # 時間方向の整合性による誤検出除去（後処理フィルタ）
     ├── hud.py           # HUD オーバーレイ描画
     ├── video_writer.py  # H.264 動画の書き出し
     ├── analyze.py       # 動画全体の解析オーケストレーション
