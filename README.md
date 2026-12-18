@@ -31,11 +31,12 @@ GitHub Actions の **「Build Executables」** ワークフローの実行結果
 - macOS (Intel): `kickline-macos-x86_64`（`kickline-x86_64`）
 
 > [!NOTE]
-> 配布される実行ファイルは未署名のため、初回起動時に macOS の Gatekeeper や Windows 11 の SmartScreen による警告が表示されることがあります。対処手順は [docs/build.md](docs/build.md) を参照してください。
+> - 配布される実行ファイルは未署名のため、初回起動時に macOS の Gatekeeper や Windows 11 の SmartScreen による警告が表示されることがあります。対処手順は [docs/build.md](docs/build.md) を参照してください。
+> - **Windows 11 で「スマート アプリ コントロール（SAC）」が有効な PC** では、SmartScreen のような「実行」ボタンが表示されず `kickline.exe` がブロックされます。その場合は実行ファイルではなく、公式 Python と `uv` を用いる手順（[docs/windows.md](docs/windows.md)）を参照してください。
 
 ### ソースから実行する場合
 
-Python 3.14 環境を管理するため [uv](https://docs.astral.sh/uv/) を使用します（Python 3.14 は `uv` が自動で取得します）。
+Python 3.14〜3.15 環境（既定は `.python-version` の `3.15`）を管理するため [uv](https://docs.astral.sh/uv/) を使用します（Python は `uv` が自動で取得します）。Windows 11 の SAC 有効環境で使う場合は [docs/windows.md](docs/windows.md) を参照してください。
 
 ```bash
 git clone https://github.com/hiracchi/kickline.git
@@ -186,6 +187,7 @@ uv run kickline analyze --video run01.mp4 --config config.json --no-postfilter
 
 ## ドキュメント
 
+- [docs/windows.md](docs/windows.md) — Windows 11（スマート アプリ コントロール有効環境を含む）でのセットアップ・起動ガイド
 - [docs/spec.md](docs/spec.md) — 全体仕様書（処理アルゴリズム、CSV 列定義、パラメータ詳細）
 - [docs/build.md](docs/build.md) — 実行ファイルのビルド・配布・初回起動時の警告対処ガイド
 - [docs/checkerboard.md](docs/checkerboard.md) — チェッカーボードによるキャリブレーション撮影ガイド（今後の対応予定機能向け）

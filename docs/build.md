@@ -8,7 +8,7 @@
 
 ## 1. 各 OS でのビルド手順
 
-いずれの OS でも事前に [uv](https://docs.astral.sh/uv/) がインストールされている必要があります（Python 3.14 は `uv` が自動で取得します）。
+いずれの OS でも事前に [uv](https://docs.astral.sh/uv/) がインストールされている必要があります（Python 3.15 を `uv` が自動で取得します。3.14 も利用可能です）。
 
 ### Windows 11（`kickline.exe`）
 
@@ -142,6 +142,9 @@ PowerShell やコマンドプロンプトから実行する場合、ダウンロ
 ```powershell
 Unblock-File .\kickline.exe
 ```
+
+> [!NOTE]
+> Windows 11 の **「スマート アプリ コントロール（SAC）」** が有効な PC では、SmartScreen のような「実行」ボタンが表示されず、未署名の `kickline.exe` は起動できません。SAC が有効な環境では、公式 Python と `uv` を用いる手順（[docs/windows.md](windows.md)）を利用してください。
 
 ---
 
