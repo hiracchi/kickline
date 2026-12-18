@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import copy
+import math
 from pathlib import Path
 import sys
+from typing import Any
 
 import cv2
 import numpy as np
@@ -14,7 +16,19 @@ import pandas as pd
 
 from kickline import __version__
 from kickline.analyze import run_analysis
-from kickline.config import DEFAULT_CONFIG, load_config
+from kickline.calibration import (
+    draw_body_preview,
+    draw_tape_preview,
+    estimate_body_centerline,
+    estimate_body_centerline_from_image,
+    interactive_body_confirm,
+    interactive_tape,
+    load_reference_image,
+    prompt_tape_cm,
+    scale_point,
+    tape_scale,
+)
+from kickline.config import DEFAULT_CONFIG, load_config, save_config
 from kickline.detect import detect_line, draw_overlay, measure, white_mask
 from kickline.io_utils import imwrite_unicode, open_video, resolve_path, video_info
 from kickline.report import bin_labels
@@ -66,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
     calibrate_parser.add_argument(
         "--image",
         required=True,
-        help="寸法基準画像のパス",
+        help="寸法基準画像（または動画）のパス",
     )
     calibrate_parser.add_argument(
         "--video",
@@ -77,6 +91,33 @@ def _build_parser() -> argparse.ArgumentParser:
         "--config",
         required=True,
         help="設定ファイル（config.json）のパス",
+    )
+    calibrate_parser.add_argument(
+        "--tape",
+        default=None,
+        help='巻尺の 2 点と目盛値 "x1,y1,cm1,x2,y2,cm2"（--image の画像座標）',
+    )
+    calibrate_parser.add_argument(
+        "--ref-x",
+        type=float,
+        default=None,
+        help="車体中心線の基準 x 座標 [px] を手動指定（自動推定より優先）",
+    )
+    calibrate_parser.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="GUI ウィンドウを表示せずに実行する（--tape の指定が必要）",
+    )
+    calibrate_parser.add_argument(
+        "--body-source",
+        choices=("image", "video"),
+        default="image",
+        help="車体中心線の推定元（image: 寸法基準画像 / video: 走行動画、既定: image）",
+    )
+    calibrate_parser.add_argument(
+        "--preview-dir",
+        default=None,
+        help="確認用画像の保存先ディレクトリ（省略時は --config と同じフォルダ）",
     )
 
     # analyze サブコマンド
@@ -329,6 +370,221 @@ def _cmd_analyze(
     return 0
 
 
+def _parse_tape_arg(
+    tape_arg: str,
+) -> tuple[tuple[float, float], float, tuple[float, float], float]:
+    """--tape 引数文字列 ``x1,y1,cm1,x2,y2,cm2`` をパースする。"""
+    parts = [p.strip() for p in tape_arg.split(",")]
+    if len(parts) != 6:
+        raise ValueError(
+            '--tape は "x1,y1,cm1,x2,y2,cm2" の 6 数値で指定してください。'
+        )
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(
+            f'--tape の数値を解釈できませんでした: "{tape_arg}"'
+        ) from exc
+
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f'--tape に不正な数値が含まれています: "{tape_arg}"')
+
+    x1, y1, cm1, x2, y2, cm2 = vals
+    return (x1, y1), cm1, (x2, y2), cm2
+
+
+def _read_video_size_and_frame(video_path: str) -> tuple[int, int, np.ndarray]:
+    """走行動画の解像度 (width, height) と確認用の代表フレームを 1 枚取得する。"""
+    cap = open_video(video_path)
+    try:
+        info = video_info(cap)
+        frame_count = int(info["frame_count"])
+        frame: np.ndarray | None = None
+
+        if frame_count > 0:
+            mid_idx = frame_count // 2
+            cap.set(cv2.CAP_PROP_POS_FRAMES, mid_idx)
+            ret, candidate = cap.read()
+            if ret and candidate is not None:
+                frame = candidate
+
+        if frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, candidate = cap.read()
+            if ret and candidate is not None:
+                frame = candidate
+
+        if frame is None:
+            raise RuntimeError(f"動画からフレームを読み込めませんでした: {video_path}")
+
+        vid_h, vid_w = frame.shape[:2]
+        return int(vid_w), int(vid_h), frame
+    finally:
+        cap.release()
+
+
+def _cmd_calibrate(
+    image_path: str,
+    video_path: str,
+    config_path: str,
+    tape_arg: str | None,
+    ref_x_arg: float | None,
+    no_gui: bool,
+    preview_dir: str | None,
+    body_source: str = "image",
+) -> int:
+    """寸法基準画像と走行動画からキャリブレーションを実行し、設定と確認用画像を保存する。"""
+    if no_gui and tape_arg is None:
+        print(
+            'エラー: --no-gui を指定する場合は --tape "x1,y1,cm1,x2,y2,cm2" も指定してください。',
+            file=sys.stderr,
+        )
+        return 1
+
+    if ref_x_arg is not None and not math.isfinite(ref_x_arg):
+        print("エラー: --ref-x には有限な数値を指定してください。", file=sys.stderr)
+        return 1
+
+    try:
+        cfg = load_config(config_path)
+    except (ValueError, OSError) as exc:
+        print(f"設定ファイル読み込みエラー: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        ref_img = load_reference_image(image_path)
+        vid_w, vid_h, sample_frame = _read_video_size_and_frame(video_path)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+
+    img_h, img_w = ref_img.shape[:2]
+
+    # 1. 巻尺による縮尺と計測ラインの取得
+    try:
+        if tape_arg is not None:
+            p1_img, cm1, p2_img, cm2 = _parse_tape_arg(tape_arg)
+        else:
+            p1_img, p2_img = interactive_tape(ref_img)
+            cm1, cm2 = prompt_tape_cm()
+
+        p1_vid = scale_point(p1_img, (img_w, img_h), (vid_w, vid_h))
+        p2_vid = scale_point(p2_img, (img_w, img_h), (vid_w, vid_h))
+        px_per_cm, measure_row_y = tape_scale(p1_vid, p2_vid, cm1, cm2)
+    except (ValueError, RuntimeError) as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+
+    cal_cfg = cfg.setdefault("calibration", {})
+    cal_cfg["image_size"] = [int(vid_w), int(vid_h)]
+    cal_cfg["px_per_cm"] = float(px_per_cm)
+    cal_cfg["measure_row_y"] = float(measure_row_y)
+
+    # 基準画像を走行動画の解像度へリサイズ（車体中心線推定・プレビュー共通で使用）
+    if (img_w, img_h) != (vid_w, vid_h):
+        interp = (
+            cv2.INTER_AREA if (img_w > vid_w or img_h > vid_h) else cv2.INTER_LINEAR
+        )
+        ref_img_resized = cv2.resize(ref_img, (vid_w, vid_h), interpolation=interp)
+    else:
+        ref_img_resized = ref_img
+
+    body_base_frame = ref_img_resized if body_source == "image" else sample_frame
+
+    # 2. 車体中心線の自動推定および確認・確定
+    est: dict[str, Any] | None = None
+    try:
+        if body_source == "image":
+            est = estimate_body_centerline_from_image(ref_img_resized, cfg)
+        else:
+            est = estimate_body_centerline(video_path, cfg)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        if ref_x_arg is None:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 1
+
+    spread_px: float | None = float(est["spread_px"]) if est is not None else None
+
+    if ref_x_arg is not None:
+        ref_x = float(ref_x_arg)
+        body_points: list[list[float]] = [
+            [ref_x, float(vid_h - 1)],
+            [ref_x, float(measure_row_y)],
+        ]
+        est_for_preview: dict[str, Any] = {
+            "a": 0.0,
+            "b": ref_x,
+            "ref_x": ref_x,
+            "points": body_points,
+            "n_points": est["n_points"] if est is not None else 0,
+            "spread_px": spread_px,
+            "source": body_source,
+        }
+    elif no_gui:
+        assert est is not None
+        ref_x = float(est["ref_x"])
+        body_points = est["points"]
+        est_for_preview = est
+    else:
+        assert est is not None
+        try:
+            ref_x, body_points = interactive_body_confirm(body_base_frame, est, cfg)
+        except RuntimeError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 1
+
+        # 手動修正された場合も確認用画像へ反映するため直線を再構成する
+        dy = float(body_points[1][1]) - float(body_points[0][1])
+        if abs(dy) >= 1e-6:
+            a_final = (float(body_points[1][0]) - float(body_points[0][0])) / dy
+            b_final = float(body_points[0][0]) - a_final * float(body_points[0][1])
+        else:
+            a_final = 0.0
+            b_final = ref_x
+        est_for_preview = {
+            **est,
+            "a": a_final,
+            "b": b_final,
+            "ref_x": ref_x,
+            "points": body_points,
+        }
+
+    cal_cfg["ref_x"] = float(ref_x)
+    cal_cfg["body_centerline"] = body_points
+
+    # 3. 設定ファイルと確認用画像の保存
+    try:
+        save_config(config_path, cfg)
+
+        preview_path = (
+            Path(preview_dir) if preview_dir is not None else Path(config_path).parent
+        )
+        tape_preview = draw_tape_preview(
+            ref_img_resized, p1_vid, p2_vid, cm1, cm2, px_per_cm
+        )
+        body_preview = draw_body_preview(body_base_frame, cfg, est_for_preview)
+
+        tape_preview_path = preview_path / "calib_tape.png"
+        body_preview_path = preview_path / "calib_body.png"
+        imwrite_unicode(tape_preview_path, tape_preview)
+        imwrite_unicode(body_preview_path, body_preview)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"保存エラー: {exc}", file=sys.stderr)
+        return 1
+
+    # 4. 結果の日本語表示
+    spread_str = f"{spread_px:.2f} px" if spread_px is not None else "なし"
+    print("キャリブレーションが完了しました。")
+    print(f"  動画解像度: {vid_w} x {vid_h}")
+    print(f"  縮尺 (px_per_cm): {px_per_cm:.3f} px/cm")
+    print(f"  計測ライン (measure_row_y): {measure_row_y:.1f} px")
+    print(f"  車体中心基準 (ref_x): {ref_x:.1f} px（推定元: {body_source}）")
+    print(f"  車体中点のばらつき (spread_px): {spread_str}")
+    print(f"  設定ファイル保存先: {config_path}")
+    print(f"  確認用画像: {tape_preview_path}, {body_preview_path}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI のメイン処理を実行し、終了コードを返す。"""
     _configure_stdio()
@@ -345,8 +601,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_analyze(args.video, args.config, args.out, args.debug_video)
 
     if args.command == "calibrate":
-        print(f"{args.command} は未実装です。", file=sys.stderr)
-        return 1
+        return _cmd_calibrate(
+            image_path=args.image,
+            video_path=args.video,
+            config_path=args.config,
+            tape_arg=args.tape,
+            ref_x_arg=args.ref_x,
+            no_gui=args.no_gui,
+            preview_dir=args.preview_dir,
+            body_source=args.body_source,
+        )
 
     parser.print_help()
     return 1
