@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ from kickline.calibration import (
     draw_tape_preview,
     estimate_body_centerline,
     estimate_body_centerline_from_image,
+    gui_available,
     scale_point,
     tape_scale,
 )
@@ -423,3 +425,130 @@ def test_cli_calibrate_no_gui_requires_tape_and_supports_ref_x_override(
     assert updated["calibration"]["body_centerline"] == [[595.5, 719.0], [595.5, 183.0]]
     assert (tmp_path / "calib_tape.png").exists()
     assert (tmp_path / "calib_body.png").exists()
+
+
+def test_gui_available_by_platform_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """sys.platform と DISPLAY / WAYLAND_DISPLAY に応じて GUI 可否が判定されること。"""
+    # Linux で DISPLAY も WAYLAND_DISPLAY も未設定または空なら False
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    assert gui_available() is False
+
+    monkeypatch.setenv("DISPLAY", "")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "   ")
+    assert gui_available() is False
+
+    # Linux で DISPLAY または WAYLAND_DISPLAY が設定されていれば True
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    assert gui_available() is True
+
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert gui_available() is True
+
+    # Windows と macOS では環境変数に関わらず True
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert gui_available() is True
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert gui_available() is True
+
+
+def test_cli_calibrate_exits_with_1_when_gui_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """GUI 不可環境では GUI を開かず終了コード 1 を返し、--no-gui / --ref-x 併用時は動作すること。"""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+    def _fail_if_called(*args: object, **kwargs: object) -> object:
+        raise AssertionError("GUI 関数が呼び出されてはいけません")
+
+    monkeypatch.setattr("kickline.__main__.interactive_tape", _fail_if_called)
+    monkeypatch.setattr("kickline.__main__.interactive_body_confirm", _fail_if_called)
+
+    ref_img_path = tmp_path / "ref.png"
+    imwrite_unicode(ref_img_path, _make_body_frame())
+
+    video_path = tmp_path / "run.mp4"
+    _write_synthetic_video(video_path, [_make_body_frame() for _ in range(8)])
+
+    config_path = tmp_path / "config.json"
+
+    # --tape も --no-gui もなし -> GUI 不可のため終了コード 1
+    rc_no_args = main(
+        [
+            "calibrate",
+            "--image",
+            str(ref_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(config_path),
+        ]
+    )
+    assert rc_no_args == 1
+    err_no_args = capsys.readouterr().err
+    assert "画面を表示できない環境です" in err_no_args
+    assert "--tape" in err_no_args
+    assert "--no-gui" in err_no_args
+
+    # --tape のみ指定（--no-gui も --ref-x もなし）-> 車体中心線確認に GUI が必要なため終了コード 1
+    rc_tape_only = main(
+        [
+            "calibrate",
+            "--image",
+            str(ref_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(config_path),
+            "--tape",
+            "112,183,30,1095,183,70",
+        ]
+    )
+    assert rc_tape_only == 1
+    err_tape_only = capsys.readouterr().err
+    assert "画面を表示できない環境です" in err_tape_only
+
+    # --tape と --no-gui を指定した場合は GUI 不可環境でも正常終了すること
+    rc_ok_no_gui = main(
+        [
+            "calibrate",
+            "--image",
+            str(ref_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(config_path),
+            "--tape",
+            "112,183,30,1095,183,70",
+            "--no-gui",
+        ]
+    )
+    assert rc_ok_no_gui == 0
+
+    # --tape と --ref-x を指定した場合（GUI 不要）も正常終了すること
+    rc_ok_ref_x = main(
+        [
+            "calibrate",
+            "--image",
+            str(ref_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(config_path),
+            "--tape",
+            "112,183,30,1095,183,70",
+            "--ref-x",
+            "600",
+        ]
+    )
+    assert rc_ok_ref_x == 0

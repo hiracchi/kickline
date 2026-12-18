@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 import os
+import sys
 from typing import Any
 
 import cv2
@@ -15,6 +16,20 @@ from kickline.io_utils import imread_unicode, open_video, resolve_path, video_in
 _VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".webm"}
 )
+
+
+def gui_available() -> bool:
+    """GUI ウィンドウを表示できる環境かどうかを判定する。
+
+    Linux では環境変数 ``DISPLAY`` と ``WAYLAND_DISPLAY`` の両方が空または未設定なら
+    ``False`` を返す。Windows と macOS では ``True`` を返す。
+    """
+    if sys.platform.startswith("linux"):
+        return bool(
+            os.environ.get("DISPLAY", "").strip()
+            or os.environ.get("WAYLAND_DISPLAY", "").strip()
+        )
+    return True
 
 
 def load_reference_image(path: str | os.PathLike[str]) -> np.ndarray:

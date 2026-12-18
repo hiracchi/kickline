@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "kickline"
 version = "0.1.0"
 description = "キックボード走行動画の白線ズレ解析ツール"
-requires-python = ">=3.11"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "opencv-python",
     "numpy",

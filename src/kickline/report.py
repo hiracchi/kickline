@@ -20,6 +20,8 @@ from kickline.sections import Section
 
 _JAPANESE_FONT_CANDIDATES: tuple[str, ...] = (
     "Yu Gothic",
+    "Hiragino Sans",
+    "Hiragino Kaku Gothic ProN",
     "Meiryo",
     "MS Gothic",
     "Noto Sans CJK JP",

@@ -21,6 +21,7 @@ from kickline.calibration import (
     draw_tape_preview,
     estimate_body_centerline,
     estimate_body_centerline_from_image,
+    gui_available,
     interactive_body_confirm,
     interactive_tape,
     load_reference_image,
@@ -443,6 +444,14 @@ def _cmd_calibrate(
 
     if ref_x_arg is not None and not math.isfinite(ref_x_arg):
         print("エラー: --ref-x には有限な数値を指定してください。", file=sys.stderr)
+        return 1
+
+    needs_gui = (tape_arg is None) or (not no_gui and ref_x_arg is None)
+    if needs_gui and not gui_available():
+        print(
+            '画面を表示できない環境です（SSH 接続など）。--tape "x1,y1,cm1,x2,y2,cm2" と --no-gui を指定して実行してください。',
+            file=sys.stderr,
+        )
         return 1
 
     try:

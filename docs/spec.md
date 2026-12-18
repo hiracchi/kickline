@@ -130,10 +130,12 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 
 ## 10. 実行環境と配布
 
-- 開発言語：Python 3.12 系
+- 対象 OS：Windows 11 と macOS
+- 開発言語：Python 3.14（`.python-version` で固定）
 - ライブラリ：opencv-python、numpy、pandas、matplotlib
 - 開発時の環境は uv（`.venv`）で管理する。
-- 配布：PyInstaller で Windows 用の exe を作る（利用者の PC に Python は不要）。
+- 配布：PyInstaller はビルドした OS 用しか作れないため、Windows 用の exe は Windows で、macOS 用のアプリは Mac でビルドする（利用者の PC に Python は不要）。macOS では Apple Silicon と Intel で別ビルドが必要であり、未署名アプリは初回起動時に右クリック→「開く」が必要になる。
+- 画面のない環境（SSH 接続など）では、キャリブレーションを `--tape "x1,y1,cm1,x2,y2,cm2"` と `--no-gui` を指定して実行する。
 
 ### コマンド例（v0.1）
 
