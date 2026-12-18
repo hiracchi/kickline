@@ -6,6 +6,11 @@ on:
     tags:
       - "v*"
 
+env:
+  # ランナーに入っている Homebrew 版 Python などには Tkinter がないことがあるため、
+  # uv が配布する Python（Tkinter 入り）だけを使う
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   build:
     name: Build (${{ matrix.artifact_name }})
@@ -26,10 +31,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
 

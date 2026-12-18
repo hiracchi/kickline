@@ -10,6 +10,9 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 1
 fi
 
+# Homebrew 版 Python には Tkinter がないことがあるため、uv が配布する Python だけを使う
+export UV_PYTHON_PREFERENCE=only-managed
+
 ARCH="$(uname -m)"
 
 echo "[1/2] 依存関係を同期しています..."
