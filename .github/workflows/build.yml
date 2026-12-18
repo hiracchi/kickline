@@ -17,15 +17,12 @@ jobs:
           - os: windows-latest
             artifact_name: kickline-windows-x64
             output_path: dist/kickline.exe
-            shell: pwsh
           - os: macos-latest
             artifact_name: kickline-macos-arm64
             output_path: dist/kickline-arm64
-            shell: bash
           - os: macos-15-intel
             artifact_name: kickline-macos-x86_64
             output_path: dist/kickline-x86_64
-            shell: bash
 
     steps:
       - name: Checkout repository
@@ -53,7 +50,7 @@ jobs:
         run: bash scripts/build_macos.sh
 
       - name: Smoke test (--version)
-        shell: ${{ matrix.shell }}
+        shell: bash
         run: ./${{ matrix.output_path }} --version
 
       - name: Upload artifact
