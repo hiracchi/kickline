@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kickline"
-version = "0.1.0"
+version = "2026.12.0"
 description = "キックボード走行動画の白線ズレ解析ツール"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]

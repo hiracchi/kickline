@@ -154,7 +154,7 @@ Unblock-File .\kickline.exe
 
 - `windows-latest` → `kickline-windows-x64`（`kickline.exe`）
 - `macos-latest` → `kickline-macos-arm64`（`kickline-arm64`）
-- `macos-13` → `kickline-macos-x86_64`（`kickline-x86_64`）
+- `macos-15-intel` → `kickline-macos-x86_64`（`kickline-x86_64`）
 
 各環境で `uv run pytest -q` のテストが通ったあとにビルドが実行され、成果物が Artifacts としてアップロードされます。
 
@@ -162,12 +162,13 @@ Unblock-File .\kickline.exe
 
 1. **手動実行（`workflow_dispatch`）**
    - GitHub リポジトリの **Actions** タブ → 左メニューから **Build Executables** を選択 → **Run workflow** をクリックして実行します。
-2. **タグ push（`v*`）**
-   - `v0.1.0` のように `v` で始まるタグを push すると自動で起動します。
+2. **タグ push（`2026.12.0` 形式）**
+   - バージョンは「年.月.連番」の暦ベースです。`pyproject.toml` と `src/kickline/__init__.py` の version を更新・コミットしてから、同じ名前のタグを push すると自動で起動します。
    ```bash
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag 2026.12.0
+   git push origin 2026.12.0
    ```
+   - 全 OS のビルドが成功すると GitHub Release が作成され、各 OS 向けの実行ファイル（Windows は zip、macOS は tar.gz）が添付されます。タグと version が一致しない場合、リリースは作られません。
 
 ### 成果物のダウンロード
 

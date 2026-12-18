@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - "v*"
+      # 暦ベースのバージョン（例: 2026.12.0）
+      - "[0-9]*.[0-9]*.[0-9]*"
 
 env:
   # ランナーに入っている Homebrew 版 Python などには Tkinter がないことがあるため、
@@ -64,3 +65,48 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.output_path }}
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    # タグ push のときだけリリースを作る（手動実行では Artifacts のみ）
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Check tag matches package version
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          pkg=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [ "$tag" != "$pkg" ]; then
+            echo "タグ ($tag) と pyproject.toml の version ($pkg) が一致しません" >&2
+            exit 1
+          fi
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+
+      - name: Package
+        shell: bash
+        run: |
+          # upload-artifact で実行権限が落ちるため、付け直してから tar にまとめる
+          chmod +x artifacts/kickline-macos-*/kickline-*
+          zip -j kickline-windows-x64.zip artifacts/kickline-windows-x64/kickline.exe
+          tar -czf kickline-macos-arm64.tar.gz  -C artifacts/kickline-macos-arm64  kickline-arm64
+          tar -czf kickline-macos-x86_64.tar.gz -C artifacts/kickline-macos-x86_64 kickline-x86_64
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            kickline-windows-x64.zip
+            kickline-macos-arm64.tar.gz
+            kickline-macos-x86_64.tar.gz
+          generate_release_notes: true
