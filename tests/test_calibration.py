@@ -13,6 +13,8 @@ import pytest
 
 from kickline.__main__ import main
 from kickline.calibration import (
+    auto_tape_scale,
+    draw_auto_tape_preview,
     draw_body_preview,
     draw_tape_preview,
     estimate_body_centerline,
@@ -64,6 +66,141 @@ def _make_body_frame(
     )
     cv2.fillPoly(frame, [trapezoid], (15, 15, 15))
     return frame
+
+
+def _make_tape_image(
+    width: int = 1280,
+    height: int = 720,
+    *,
+    px_per_cm: float = 24.575,
+    center_y: float = 183.0,
+    band_half_h: float = 20.0,
+    tilt_deg: float = 0.0,
+    first_label_x: float = 112.0,
+    label_indices: tuple[int, ...] = (0, 1, 2, 3, 4),
+    draw_ticks: bool = True,
+    draw_white_digits: bool = True,
+    bolt_xs: tuple[float, ...] = (520.0, 655.0),
+    include_body: bool = False,
+    body_center_x: float = 610.0,
+) -> np.ndarray:
+    """灰色の床・白い巻尺帯・1cm黒目盛・10cm淡赤ラベル・ボルト2本を持つ合成画像を生成する。"""
+    # 明るい灰色のコンクリート床
+    img = np.full((height, width, 3), (155, 155, 155), dtype=np.uint8)
+
+    if include_body:
+        y_top = int(round(height * 0.36))
+        y_bot = height - 1
+        top_hw = width * 0.14
+        bot_hw = width * 0.19
+        trapezoid = np.array(
+            [
+                [int(round(body_center_x - top_hw)), y_top],
+                [int(round(body_center_x + top_hw)), y_top],
+                [int(round(body_center_x + bot_hw)), y_bot],
+                [int(round(body_center_x - bot_hw)), y_bot],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(img, [trapezoid], (15, 15, 15))
+
+    # 画面下部の赤い車体部品（帯の外の赤が無視されることを確認するための妨害要素）
+    red_y0 = int(round(height * 0.81))
+    red_y1 = int(round(height * 0.88))
+    red_x0 = int(round(width * 0.40))
+    red_x1 = int(round(width * 0.56))
+    cv2.rectangle(img, (red_x0, red_y0), (red_x1, red_y1), (35, 35, 225), thickness=-1)
+
+    cx0 = 0.5 * float(width)
+    cy0 = float(center_y)
+    rad = math.radians(tilt_deg)
+    ux, uy = math.cos(rad), math.sin(rad)
+    nx, ny = -uy, ux
+
+    def _pt(s: float, n_off: float) -> tuple[int, int]:
+        px = cx0 + s * ux + n_off * nx
+        py = cy0 + s * uy + n_off * ny
+        return int(round(px)), int(round(py))
+
+    # 白い巻尺の帯
+    s_span = float(width) * 0.75
+    band_poly = np.array(
+        [
+            _pt(-s_span, -band_half_h),
+            _pt(s_span, -band_half_h),
+            _pt(s_span, band_half_h),
+            _pt(-s_span, band_half_h),
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(img, [band_poly], (242, 242, 242))
+
+    # 最初の 10cm ラベルの沿線座標（x = first_label_x 付近）
+    s_first = (float(first_label_x) - cx0) / ux if abs(ux) > 1e-6 else 0.0
+
+    # 1cm ごとの黒い細線
+    if draw_ticks:
+        tick_thick = max(1, int(round(float(width) / 1280.0)))
+        tick_half = band_half_h * 0.85
+        for k in range(-12, 65):
+            s_k = s_first + float(k) * px_per_cm
+            p_a = _pt(s_k, -tick_half)
+            p_b = _pt(s_k, tick_half)
+            if -20 <= p_a[0] <= width + 20 or -20 <= p_b[0] <= width + 20:
+                cv2.line(img, p_a, p_b, (30, 30, 30), thickness=tick_thick)
+
+    # 10cm ごとの淡い赤の四角（BGR で (150, 150, 250) 程度）
+    d_10cm = px_per_cm * 10.0
+    lbl_hw = px_per_cm * 0.65
+    lbl_hh = band_half_h * 0.72
+    font_scale = 0.55 * (float(width) / 1280.0)
+    font_thick = max(1, int(round(2.0 * float(width) / 1280.0)))
+
+    for m in label_indices:
+        s_m = s_first + float(m) * d_10cm
+        rect_poly = np.array(
+            [
+                _pt(s_m - lbl_hw, -lbl_hh),
+                _pt(s_m + lbl_hw, -lbl_hh),
+                _pt(s_m + lbl_hw, lbl_hh),
+                _pt(s_m - lbl_hw, lbl_hh),
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(img, [rect_poly], (150, 150, 250))
+
+        if draw_white_digits:
+            center_pt = _pt(s_m, 0.0)
+            text = str(30 + m * 10)
+            (tw, th), _ = cv2.getTextSize(
+                text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick
+            )
+            cv2.putText(
+                img,
+                text,
+                (center_pt[0] - tw // 2, center_pt[1] + th // 2),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (245, 245, 245),
+                font_thick,
+                cv2.LINE_AA,
+            )
+
+    # ボルトに相当する黒い縦棒 2 本で帯を横切らせる
+    bolt_half_w = max(8, int(round(11.0 * float(width) / 1280.0)))
+    bolt_y0 = max(0, int(round(center_y - band_half_h * 3.0)))
+    bolt_y1 = min(height - 1, int(round(center_y + band_half_h * 3.0)))
+    for bx in bolt_xs:
+        bx_i = int(round(bx))
+        cv2.rectangle(
+            img,
+            (max(0, bx_i - bolt_half_w), bolt_y0),
+            (min(width - 1, bx_i + bolt_half_w), bolt_y1),
+            (20, 20, 20),
+            thickness=-1,
+        )
+
+    return img
 
 
 def _write_synthetic_video(
@@ -260,6 +397,21 @@ def test_draw_previews_return_copy_without_mutating_input() -> None:
     assert np.array_equal(frame, orig)
     assert not np.array_equal(tape_vis, orig)
 
+    auto_res = {
+        "px_per_cm": 24.575,
+        "measure_row_y": 183.0,
+        "tape_line": [0.0, 183.0],
+        "marks": [[112.0, 183.0], [357.75, 183.0], [603.5, 183.0]],
+        "n_marks": 3,
+        "confidence": 0.9,
+        "method": "red_labels+ticks",
+    }
+    auto_tape_vis = draw_auto_tape_preview(frame, auto_res)
+    assert auto_tape_vis.shape == frame.shape
+    assert auto_tape_vis.dtype == np.uint8
+    assert np.array_equal(frame, orig)
+    assert not np.array_equal(auto_tape_vis, orig)
+
     est = {
         "a": 0.0,
         "b": 610.0,
@@ -273,6 +425,106 @@ def test_draw_previews_return_copy_without_mutating_input() -> None:
     assert body_vis.dtype == np.uint8
     assert np.array_equal(frame, orig)
     assert not np.array_equal(body_vis, orig)
+
+
+def test_auto_tape_scale_horizontal_synthetic() -> None:
+    """水平な合成巻尺画像（ボルト2本・淡赤ラベル・1cm目盛・下部赤部品）で縮尺と中心行を精度よく検出できること。"""
+    true_px_per_cm = 24.575
+    true_y = 183.0
+    img = _make_tape_image(
+        px_per_cm=true_px_per_cm,
+        center_y=true_y,
+        tilt_deg=0.0,
+        include_body=True,
+    )
+
+    res = auto_tape_scale(img, debug=True)
+
+    for key in (
+        "px_per_cm",
+        "measure_row_y",
+        "tape_line",
+        "marks",
+        "n_marks",
+        "confidence",
+        "method",
+        "debug",
+    ):
+        assert key in res
+
+    assert abs(res["px_per_cm"] - true_px_per_cm) / true_px_per_cm <= 0.01
+    assert abs(res["measure_row_y"] - true_y) <= 3.0
+    assert res["n_marks"] == 5
+    assert len(res["marks"]) == 5
+    assert 0.8 <= res["confidence"] <= 1.0
+    assert res["method"] in ("red_labels", "red_labels+ticks")
+    assert abs(res["tape_line"][0]) < 0.02
+
+
+def test_auto_tape_scale_tilted_synthetic() -> None:
+    """帯をわずかに傾けた（約 1 度）合成巻尺画像でも真値の ±1%・±3px 以内で検出できること。"""
+    true_px_per_cm = 24.575
+    true_y = 188.0
+
+    for tilt_deg in (1.0, -1.2):
+        img = _make_tape_image(
+            px_per_cm=true_px_per_cm,
+            center_y=true_y,
+            tilt_deg=tilt_deg,
+        )
+        res = auto_tape_scale(img)
+
+        assert abs(res["px_per_cm"] - true_px_per_cm) / true_px_per_cm <= 0.01
+        assert abs(res["measure_row_y"] - true_y) <= 3.0
+        assert res["n_marks"] >= 4
+        expected_slope = math.tan(math.radians(tilt_deg))
+        assert abs(res["tape_line"][0] - expected_slope) <= 0.015
+
+
+def test_auto_tape_scale_missing_middle_and_two_labels() -> None:
+    """中央ラベル欠損でも間隔を正しく推定し、ラベル 2 個時は低い信頼度で受け入れること。"""
+    true_px_per_cm = 24.575
+    true_y = 183.0
+
+    # 中央の 50cm ラベルが欠損した 4 個ケース
+    img_gap = _make_tape_image(
+        px_per_cm=true_px_per_cm,
+        center_y=true_y,
+        label_indices=(0, 1, 3, 4),
+    )
+    res_gap = auto_tape_scale(img_gap)
+    assert abs(res_gap["px_per_cm"] - true_px_per_cm) / true_px_per_cm <= 0.01
+    assert abs(res_gap["measure_row_y"] - true_y) <= 3.0
+    assert res_gap["n_marks"] == 4
+
+    # 2 個のみ見えるケースは信頼度を下げて受け入れる
+    img_two = _make_tape_image(
+        px_per_cm=true_px_per_cm,
+        center_y=true_y,
+        label_indices=(0, 1),
+        draw_ticks=False,
+    )
+    res_two = auto_tape_scale(img_two)
+    assert abs(res_two["px_per_cm"] - true_px_per_cm) / true_px_per_cm <= 0.01
+    assert abs(res_two["measure_row_y"] - true_y) <= 3.0
+    assert res_two["n_marks"] == 2
+    assert res_two["method"] == "red_labels"
+    assert res_two["confidence"] < 0.6
+
+
+def test_auto_tape_scale_raises_when_labels_insufficient() -> None:
+    """赤ラベルが 1 個以下しか見えない画像や帯のない画像では RuntimeError を送出すること。"""
+    img_one = _make_tape_image(label_indices=(2,))
+    with pytest.raises(RuntimeError):
+        auto_tape_scale(img_one)
+
+    img_zero = _make_tape_image(label_indices=())
+    with pytest.raises(RuntimeError):
+        auto_tape_scale(img_zero)
+
+    img_blank = np.full((720, 1280, 3), (155, 155, 155), dtype=np.uint8)
+    with pytest.raises(RuntimeError):
+        auto_tape_scale(img_blank)
 
 
 def test_cli_calibrate_no_gui_updates_config_and_saves_previews(tmp_path: Path) -> None:
@@ -374,10 +626,10 @@ def test_cli_calibrate_no_gui_updates_config_and_saves_previews(tmp_path: Path) 
     assert abs(updated_vid["calibration"]["ref_x"] - video_center_x_1280) <= 5.0
 
 
-def test_cli_calibrate_no_gui_requires_tape_and_supports_ref_x_override(
+def test_cli_calibrate_no_gui_defaults_to_auto_and_supports_ref_x_override(
     tmp_path: Path,
 ) -> None:
-    """--no-gui で --tape 欠落時はエラー終了し、--ref-x 指定時は優先されること。"""
+    """--no-gui で --tape 省略時は自動読み取りを試行し、失敗時は終了コード 1、--ref-x は優先されること。"""
     ref_img_path = tmp_path / "ref.png"
     imwrite_unicode(ref_img_path, np.zeros((720, 1280, 3), dtype=np.uint8))
 
@@ -386,7 +638,7 @@ def test_cli_calibrate_no_gui_requires_tape_and_supports_ref_x_override(
 
     config_path = tmp_path / "config.json"
 
-    # --no-gui かつ --tape なしはエラー
+    # --no-gui かつ --tape 省略は自動読み取りを行う（巻尺のない黒画像では検出失敗でエラー終了）
     rc_err = main(
         [
             "calibrate",
@@ -425,6 +677,176 @@ def test_cli_calibrate_no_gui_requires_tape_and_supports_ref_x_override(
     assert updated["calibration"]["body_centerline"] == [[595.5, 719.0], [595.5, 183.0]]
     assert (tmp_path / "calib_tape.png").exists()
     assert (tmp_path / "calib_body.png").exists()
+
+
+def test_cli_calibrate_auto_tape_and_no_gui_default(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--tape auto および --no-gui（--tape 省略）で解像度換算と結果表示が正しく動作すること。"""
+    true_px_per_cm_1280 = 24.575
+    true_y_1280 = 183.0
+    image_center_x_1280 = 610.0
+
+    # 1920x1080 の寸法基準画像（1280x720 に対して 1.5 倍）と 1280x720 の走行動画
+    ref_img_path = tmp_path / "tape_ref_1080p.png"
+    ref_img = _make_tape_image(
+        width=1920,
+        height=1080,
+        px_per_cm=true_px_per_cm_1280 * 1.5,
+        center_y=true_y_1280 * 1.5,
+        band_half_h=30.0,
+        first_label_x=112.0 * 1.5,
+        bolt_xs=(520.0 * 1.5, 655.0 * 1.5),
+        include_body=True,
+        body_center_x=image_center_x_1280 * 1.5,
+    )
+    imwrite_unicode(ref_img_path, ref_img)
+
+    video_path = tmp_path / "run_720p.mp4"
+    _write_synthetic_video(video_path, [_make_body_frame() for _ in range(10)])
+
+    config_path = tmp_path / "config.json"
+    preview_dir = tmp_path / "previews"
+
+    # 1. --tape auto --no-gui
+    rc_auto = main(
+        [
+            "calibrate",
+            "--image",
+            str(ref_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(config_path),
+            "--tape",
+            "auto",
+            "--no-gui",
+            "--preview-dir",
+            str(preview_dir),
+        ]
+    )
+    assert rc_auto == 0
+    out_auto = capsys.readouterr().out
+    assert "method=" in out_auto
+    assert "n_marks=" in out_auto
+    assert "confidence=" in out_auto
+
+    cal_auto = load_config(config_path)["calibration"]
+    assert cal_auto["image_size"] == [1280, 720]
+    assert abs(cal_auto["px_per_cm"] - true_px_per_cm_1280) / true_px_per_cm_1280 <= 0.01
+    assert abs(cal_auto["measure_row_y"] - true_y_1280) <= 3.0
+    assert abs(cal_auto["ref_x"] - image_center_x_1280) <= 5.0
+    assert (preview_dir / "calib_tape.png").exists()
+    assert (preview_dir / "calib_body.png").exists()
+
+    # 2. --no-gui のみ（--tape 省略時は自動で auto を使う）
+    config_path2 = tmp_path / "config_default.json"
+    rc_default = main(
+        [
+            "calibrate",
+            "--image",
+            str(ref_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(config_path2),
+            "--no-gui",
+        ]
+    )
+    assert rc_default == 0
+    cal_default = load_config(config_path2)["calibration"]
+    assert abs(cal_default["px_per_cm"] - true_px_per_cm_1280) / true_px_per_cm_1280 <= 0.01
+    assert abs(cal_default["measure_row_y"] - true_y_1280) <= 3.0
+
+
+def test_cli_calibrate_gui_auto_accept_switch_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GUI モードで --tape 省略時の採用・手動切替・失敗時フォールバックを検証する。"""
+    monkeypatch.setattr("kickline.__main__.gui_available", lambda: True)
+
+    video_path = tmp_path / "run.mp4"
+    _write_synthetic_video(video_path, [_make_body_frame() for _ in range(8)])
+
+    tape_img_path = tmp_path / "tape_ok.png"
+    imwrite_unicode(tape_img_path, _make_tape_image(include_body=True))
+
+    blank_img_path = tmp_path / "tape_ng.png"
+    imwrite_unicode(blank_img_path, _make_body_frame())
+
+    # 1. 自動読み取り成功 & ユーザーが Enter 採用 -> interactive_tape は呼ばれない
+    def _fail_manual(*args: object, **kwargs: object) -> object:
+        raise AssertionError("自動読み取り採用時は手動クリックを呼んではいけません")
+
+    monkeypatch.setattr("kickline.__main__.interactive_auto_tape_confirm", lambda *a, **kw: True)
+    monkeypatch.setattr("kickline.__main__.interactive_tape", _fail_manual)
+
+    cfg1 = tmp_path / "cfg_accept.json"
+    rc1 = main(
+        [
+            "calibrate",
+            "--image",
+            str(tape_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(cfg1),
+            "--ref-x",
+            "600",
+        ]
+    )
+    assert rc1 == 0
+    assert abs(load_config(cfg1)["calibration"]["px_per_cm"] - 24.575) / 24.575 <= 0.01
+
+    # 2. 自動読み取り成功 & ユーザーが c キーで手動切替 -> interactive_tape が呼ばれる
+    manual_called = {"count": 0}
+
+    def _fake_manual_tape(*args: object, **kwargs: object) -> tuple[tuple[float, float], tuple[float, float]]:
+        manual_called["count"] += 1
+        return (100.0, 180.0), (1100.0, 180.0)
+
+    monkeypatch.setattr("kickline.__main__.interactive_auto_tape_confirm", lambda *a, **kw: False)
+    monkeypatch.setattr("kickline.__main__.interactive_tape", _fake_manual_tape)
+    monkeypatch.setattr("kickline.__main__.prompt_tape_cm", lambda: (0.0, 40.0))
+
+    cfg2 = tmp_path / "cfg_switch.json"
+    rc2 = main(
+        [
+            "calibrate",
+            "--image",
+            str(tape_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(cfg2),
+            "--ref-x",
+            "600",
+        ]
+    )
+    assert rc2 == 0
+    assert manual_called["count"] == 1
+    assert math.isclose(load_config(cfg2)["calibration"]["px_per_cm"], 25.0, rel_tol=1e-6)
+
+    # 3. 自動読み取り失敗 -> 手動クリックへフォールバック
+    cfg3 = tmp_path / "cfg_fallback.json"
+    rc3 = main(
+        [
+            "calibrate",
+            "--image",
+            str(blank_img_path),
+            "--video",
+            str(video_path),
+            "--config",
+            str(cfg3),
+            "--ref-x",
+            "600",
+        ]
+    )
+    assert rc3 == 0
+    assert manual_called["count"] == 2
+    assert math.isclose(load_config(cfg3)["calibration"]["px_per_cm"], 25.0, rel_tol=1e-6)
 
 
 def test_gui_available_by_platform_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -471,6 +893,7 @@ def test_cli_calibrate_exits_with_1_when_gui_unavailable(
     def _fail_if_called(*args: object, **kwargs: object) -> object:
         raise AssertionError("GUI 関数が呼び出されてはいけません")
 
+    monkeypatch.setattr("kickline.__main__.interactive_auto_tape_confirm", _fail_if_called)
     monkeypatch.setattr("kickline.__main__.interactive_tape", _fail_if_called)
     monkeypatch.setattr("kickline.__main__.interactive_body_confirm", _fail_if_called)
 
@@ -497,7 +920,7 @@ def test_cli_calibrate_exits_with_1_when_gui_unavailable(
     assert rc_no_args == 1
     err_no_args = capsys.readouterr().err
     assert "画面を表示できない環境です" in err_no_args
-    assert "--tape" in err_no_args
+    assert "--tape auto" in err_no_args
     assert "--no-gui" in err_no_args
 
     # --tape のみ指定（--no-gui も --ref-x もなし）-> 車体中心線確認に GUI が必要なため終了コード 1

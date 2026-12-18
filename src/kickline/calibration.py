@@ -98,6 +98,615 @@ def tape_scale(
     return float(px_per_cm), float(measure_row_y)
 
 
+def _detect_tape_band(
+    hsv: np.ndarray,
+) -> tuple[float, float, float, int, np.ndarray]:
+    """HSV 画像から巻尺の白い帯を検出し、中心線 ``y = c * x + d`` と半幅を返す。
+
+    Returns:
+        ``(c, d, band_half_h, n_inliers, band_mask)`` のタプル。
+
+    Raises:
+        RuntimeError: 巻尺の白い帯を検出できない場合。
+    """
+    h, w = hsv.shape[:2]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+
+    # 縦方向のトップハット変換で、周囲の床より明るい細長い水平帯を強調する
+    k_vert = max(31, int(round(h * 0.20)) | 1)
+    kernel_v = cv2.getStructuringElement(cv2.MORPH_RECT, (1, k_vert))
+    v_open = cv2.morphologyEx(v_ch, cv2.MORPH_OPEN, kernel_v)
+    v_tophat = cv2.subtract(v_ch, v_open)
+
+    # 明るく低彩度かつ縦方向の局所背景より十分に明るい画素を巻尺の白地候補とする
+    band_mask = (
+        (v_ch >= 165) & (s_ch <= 85) & (v_tophat >= 22)
+    ).astype(np.uint8) * 255
+
+    # 小さな孤立ノイズを除去し、横方向のクロージングで黒い目盛や数字の隙間を埋める
+    kernel_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    band_mask = cv2.morphologyEx(band_mask, cv2.MORPH_OPEN, kernel_open)
+
+    k_close_h = max(7, int(round(w * 0.012)) | 1)
+    kernel_close_h = cv2.getStructuringElement(cv2.MORPH_RECT, (k_close_h, 1))
+    band_mask = cv2.morphologyEx(band_mask, cv2.MORPH_CLOSE, kernel_close_h)
+
+    # 行ごとの白地割合を縦方向に軽く平滑化し、帯がわずかに傾いていても粗い中心行を拾う
+    row_ratio = np.mean(band_mask > 0, axis=1)
+    smooth_h = max(7, int(round(h * 0.035)) | 1)
+    kernel_1d = np.ones(smooth_h, dtype=np.float64) / float(smooth_h)
+    smoothed = np.convolve(row_ratio, kernel_1d, mode="same")
+    coarse_y = int(np.argmax(smoothed))
+    if float(smoothed[coarse_y]) < 0.15:
+        raise RuntimeError("画像から巻尺の白い帯を検出できませんでした。")
+
+    # 粗い中心行の上下で、一定間隔の列ごとに帯の上端・下端を探索する
+    search_half_h = max(60, int(round(h * 0.16)))
+    y_lo = max(0, coarse_y - search_half_h)
+    y_hi = min(h, coarse_y + search_half_h + 1)
+
+    col_step = max(16, int(round(w / 32.0)))
+    half_col_w = max(4, int(round(w * 0.008)))
+    min_band_h = max(8.0, float(h) * 0.015)
+    max_band_h = float(h) * 0.16
+
+    gap_fill_k = max(3, int(round(h * 0.006)) | 1)
+    kernel_gap = np.ones((gap_fill_k, 1), dtype=np.uint8)
+
+    col_xs: list[float] = []
+    col_ymids: list[float] = []
+    col_hs: list[float] = []
+
+    for x_c in range(col_step // 2, w - col_step // 2 + 1, col_step):
+        x0 = max(0, x_c - half_col_w)
+        x1 = min(w, x_c + half_col_w + 1)
+        strip = band_mask[y_lo:y_hi, x0:x1] > 0
+        col_prof = (np.mean(strip, axis=1) >= 0.45).astype(np.uint8)
+        if not np.any(col_prof):
+            continue
+
+        col_prof = cv2.morphologyEx(
+            col_prof.reshape(-1, 1), cv2.MORPH_CLOSE, kernel_gap
+        ).ravel()
+
+        padded = np.zeros(col_prof.size + 2, dtype=np.int8)
+        padded[1:-1] = (col_prof > 0).astype(np.int8)
+        diff = np.diff(padded)
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+
+        best_run: tuple[int, int] | None = None
+        best_score = -float("inf")
+        for s_idx, e_idx in zip(starts, ends):
+            run_h = float(e_idx - s_idx)
+            if not (min_band_h <= run_h <= max_band_h):
+                continue
+            mid_y = float(y_lo) + 0.5 * (float(s_idx) + float(e_idx - 1))
+            dist = abs(mid_y - float(coarse_y))
+            run_score = run_h - 0.15 * dist
+            if run_score > best_score:
+                best_score = run_score
+                best_run = (int(s_idx), int(e_idx))
+
+        if best_run is not None:
+            s_idx, e_idx = best_run
+            y_top = float(y_lo + s_idx)
+            y_bot = float(y_lo + e_idx - 1)
+            col_xs.append(float(x_c))
+            col_ymids.append(0.5 * (y_top + y_bot))
+            col_hs.append(float(e_idx - s_idx))
+
+    if len(col_xs) < 4:
+        raise RuntimeError("巻尺の帯を十分な列数で追跡できませんでした。")
+
+    xs_arr = np.asarray(col_xs, dtype=np.float64)
+    ymids_arr = np.asarray(col_ymids, dtype=np.float64)
+    hs_arr = np.asarray(col_hs, dtype=np.float64)
+
+    # ボルトや反射で異常な幅になった列を除外してから RANSAC で中心線を当てはめる
+    med_h = float(np.median(hs_arr))
+    valid_h = (hs_arr >= 0.55 * med_h) & (hs_arr <= 1.55 * med_h)
+    if int(np.count_nonzero(valid_h)) >= 4:
+        xs_fit = xs_arr[valid_h]
+        ymids_fit = ymids_arr[valid_h]
+        hs_fit = hs_arr[valid_h]
+    else:
+        xs_fit = xs_arr
+        ymids_fit = ymids_arr
+        hs_fit = hs_arr
+
+    ransac_thresh = max(3.5, med_h * 0.20)
+    try:
+        c, d, n_inliers = _robust_fit_line(
+            xs_fit,
+            ymids_fit,
+            thresh_px=ransac_thresh,
+            iters=300,
+            seed=0,
+        )
+    except RuntimeError as exc:
+        raise RuntimeError("巻尺の帯中心線の直線当てはめに失敗しました。") from exc
+
+    if n_inliers < 4 or abs(c) > 0.35:
+        raise RuntimeError("水平に近い巻尺の帯を検出できませんでした。")
+
+    inlier_mask = np.abs(ymids_fit - (c * xs_fit + d)) <= ransac_thresh
+    band_h = float(np.median(hs_fit[inlier_mask])) if np.any(inlier_mask) else med_h
+    return float(c), float(d), 0.5 * band_h, int(n_inliers), band_mask
+
+
+def _detect_red_labels(
+    img: np.ndarray,
+    hsv: np.ndarray,
+    c: float,
+    d: float,
+    band_half_h: float,
+) -> tuple[list[tuple[float, float, float]], list[tuple[int, int]], np.ndarray]:
+    """巻尺の帯内部から 10cm 赤ラベルの候補中心と x 範囲を抽出する。
+
+    Returns:
+        ``(candidates, red_boxes, red_mask_roi)`` のタプル。
+        ``candidates`` は ``(cx, cy, area)`` のリスト、``red_boxes`` は各成分の
+        ``(x_left, x_right)`` リスト。
+    """
+    h, w = img.shape[:2]
+    band_h = 2.0 * band_half_h
+    margin_y = max(6.0, band_half_h * 1.15)
+
+    y_at_left = d
+    y_at_right = c * float(w - 1) + d
+    roi_y0 = max(0, int(math.floor(min(y_at_left, y_at_right) - margin_y)) - 2)
+    roi_y1 = min(h, int(math.ceil(max(y_at_left, y_at_right) + margin_y)) + 3)
+
+    roi_bgr = img[roi_y0:roi_y1, :]
+    roi_hsv = hsv[roi_y0:roi_y1, :]
+    rh = roi_hsv[:, :, 0]
+    rs = roi_hsv[:, :, 1]
+    rv = roi_hsv[:, :, 2]
+
+    rb = roi_bgr[:, :, 0].astype(np.int16)
+    rg = roi_bgr[:, :, 1].astype(np.int16)
+    rr = roi_bgr[:, :, 2].astype(np.int16)
+    redness = rr - np.maximum(rg, rb)
+
+    ys_roi = np.arange(roi_y0, roi_y1, dtype=np.float64)[:, None]
+    xs_roi = np.arange(w, dtype=np.float64)[None, :]
+    in_tape_roi = np.abs(ys_roi - (c * xs_roi + d)) <= margin_y
+
+    # 露出オーバーの薄い赤ラベルにも対応するよう、色相と R - max(G, B) を緩めに併用する
+    red_hue = (rh <= 14) | (rh >= 160)
+    raw_red = (
+        in_tape_roi
+        & red_hue
+        & (rs >= 35)
+        & (rv >= 140)
+        & (redness >= 18)
+    ).astype(np.uint8) * 255
+
+    # 赤ラベル内部の白抜き数字による分断を防ぐためクロージングを行う
+    close_k = max(5, int(round(band_h * 0.25)) | 1)
+    kernel_close = cv2.getStructuringElement(cv2.MORPH_RECT, (close_k, close_k))
+    closed_red = cv2.morphologyEx(raw_red, cv2.MORPH_CLOSE, kernel_close)
+
+    n_labels, label_map, stats, centroids = cv2.connectedComponentsWithStats(
+        closed_red, connectivity=8
+    )
+
+    min_w = max(4.0, band_h * 0.15)
+    max_w = min(float(w) * 0.15, band_h * 3.5)
+    min_h = max(4.0, band_h * 0.18)
+    max_h = band_h * 2.4
+    min_area = max(16.0, (band_h * 0.18) ** 2)
+
+    raw_candidates: list[tuple[float, float, float, int, int]] = []
+    raw_red_bool = raw_red > 0
+
+    for idx in range(1, n_labels):
+        bw = float(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = float(stats[idx, cv2.CC_STAT_HEIGHT])
+        area = float(stats[idx, cv2.CC_STAT_AREA])
+        if not (min_w <= bw <= max_w and min_h <= bh <= max_h and area >= min_area):
+            continue
+
+        x_l = int(stats[idx, cv2.CC_STAT_LEFT])
+        y_t = int(stats[idx, cv2.CC_STAT_TOP])
+        w_i = int(stats[idx, cv2.CC_STAT_WIDTH])
+        h_i = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        comp_mask = label_map[y_t : y_t + h_i, x_l : x_l + w_i] == idx
+        raw_px = int(
+            np.count_nonzero(
+                raw_red_bool[y_t : y_t + h_i, x_l : x_l + w_i] & comp_mask
+            )
+        )
+        if raw_px < max(10, int(round(area * 0.15))):
+            continue
+
+        cx = float(centroids[idx][0])
+        cy = float(centroids[idx][1]) + float(roi_y0)
+        raw_candidates.append((cx, cy, area, x_l, x_l + w_i))
+
+    # 万一 1 つのラベルが近接する複数成分に分断された場合は統合する
+    raw_candidates.sort(key=lambda item: item[0])
+    merge_dx = min(band_h * 0.8, float(w) / 40.0)
+    merged: list[tuple[float, float, float, int, int]] = []
+    for cx, cy, area, xl, xr in raw_candidates:
+        if merged and abs(cx - merged[-1][0]) <= merge_dx:
+            px, py, pa, pxl, pxr = merged[-1]
+            tot = pa + area
+            merged[-1] = (
+                (px * pa + cx * area) / tot,
+                (py * pa + cy * area) / tot,
+                tot,
+                min(pxl, xl),
+                max(pxr, xr),
+            )
+        else:
+            merged.append((cx, cy, area, xl, xr))
+
+    candidates = [(cx, cy, area) for cx, cy, area, _, _ in merged]
+    red_boxes = [(xl, xr) for _, _, _, xl, xr in merged]
+    return candidates, red_boxes, closed_red
+
+
+def _estimate_label_spacing(
+    candidates: Sequence[tuple[float, float, float]],
+    width: int,
+    c: float,
+    d: float,
+) -> dict[str, Any]:
+    """赤ラベル候補列から 10cm 間隔 D と整合ラベル集合を推定する。
+
+    帯中心線に沿った座標 ``s`` 上で全ペア差を 1〜8 の整数で割った候補間隔を評価し、
+    最も良く整合する格子 ``s = s0 + k * D`` を最小二乗で再フィットして返す。
+    """
+    m_cnt = len(candidates)
+    if m_cnt < 2:
+        raise RuntimeError(
+            f"巻尺の 10cm 赤ラベルを十分に検出できませんでした（検出候補数: {m_cnt}）。"
+        )
+
+    norm = math.hypot(1.0, c)
+    cos_t = 1.0 / norm
+    sin_t = c / norm
+    s_vals = np.array(
+        [cx * cos_t + (cy - d) * sin_t for cx, cy, _ in candidates],
+        dtype=np.float64,
+    )
+
+    d_min = float(width) / 20.0
+    d_max = float(width) / 2.0
+
+    d_cands_raw: list[float] = []
+    for i in range(m_cnt):
+        for j in range(i + 1, m_cnt):
+            diff = float(s_vals[j] - s_vals[i])
+            if diff <= 0.0:
+                continue
+            for div in range(1, 9):
+                dc = diff / float(div)
+                if d_min <= dc <= d_max:
+                    d_cands_raw.append(dc)
+
+    if not d_cands_raw:
+        raise RuntimeError(
+            "赤ラベル候補の間隔が妥当な範囲（画像幅の 1/20〜1/2）に収まりませんでした。"
+        )
+
+    d_cands_raw.sort()
+    d_cands: list[float] = [d_cands_raw[0]]
+    for dc in d_cands_raw[1:]:
+        if dc - d_cands[-1] >= 0.5:
+            d_cands.append(dc)
+
+    best_key: tuple[int, float, float, float] | None = None
+    best_fit: dict[str, Any] | None = None
+
+    for dc in d_cands:
+        tol = max(6.0, min(18.0, dc * 0.06))
+        for anchor_idx in range(m_cnt):
+            s_anchor = float(s_vals[anchor_idx])
+            by_k: dict[int, tuple[float, int]] = {}
+            for idx in range(m_cnt):
+                k_int = int(round((float(s_vals[idx]) - s_anchor) / dc))
+                res = abs(float(s_vals[idx]) - (s_anchor + float(k_int) * dc))
+                if res <= tol:
+                    prev = by_k.get(k_int)
+                    if prev is None or res < prev[0]:
+                        by_k[k_int] = (res, idx)
+
+            if len(by_k) < 2:
+                continue
+
+            sorted_ks = sorted(by_k.keys())
+            k_min = sorted_ks[0]
+            ks = np.array([k - k_min for k in sorted_ks], dtype=np.float64)
+            idxs = [by_k[k][1] for k in sorted_ks]
+            s_sel = s_vals[idxs]
+
+            # 割り当てられた格子番号差の最大公約数が 2 以上なら分数周期とみなして除外する
+            k_pos = [int(k) for k in ks if int(k) > 0]
+            g = math.gcd(*k_pos) if k_pos else 1
+            if g > 1 and dc * float(g) <= d_max * 1.02:
+                continue
+
+            # 最小二乗で s = s0 + k * D を再フィット
+            k_mean = float(np.mean(ks))
+            s_mean = float(np.mean(s_sel))
+            dk = ks - k_mean
+            denom = float(np.dot(dk, dk))
+            if denom <= 1e-9:
+                continue
+            d_fit = float(np.dot(dk, s_sel - s_mean) / denom)
+            s0_fit = s_mean - d_fit * k_mean
+
+            if not (d_min <= d_fit <= d_max):
+                continue
+
+            residuals = np.abs(s_sel - (s0_fit + ks * d_fit))
+            if float(np.max(residuals)) > tol * 1.25:
+                continue
+
+            n_inliers = int(len(idxs))
+            k_span = int(ks[-1] - ks[0]) + 1
+            n_missing = k_span - n_inliers
+            mean_res = float(np.mean(residuals))
+
+            # 3 個以上整合する解を 2 個整合より優先し、過度な空白格子を持つ細かすぎる周期を抑制する
+            has_3plus = 1 if n_inliers >= 3 else 0
+            score = float(n_inliers) - 0.45 * float(n_missing) - 0.20 * (mean_res / tol)
+            cand_key = (has_3plus, score, -mean_res, d_fit)
+
+            if best_key is None or cand_key > best_key:
+                best_key = cand_key
+                best_fit = {
+                    "D": float(d_fit),
+                    "s0": float(s0_fit),
+                    "idxs": idxs,
+                    "n_inliers": n_inliers,
+                    "k_span": k_span,
+                    "mean_res": mean_res,
+                    "tol": tol,
+                }
+
+    if best_fit is None:
+        raise RuntimeError(
+            "赤ラベル候補から整合する等間隔パターンを推定できませんでした。"
+        )
+
+    return best_fit
+
+
+def _refine_with_ticks(
+    gray: np.ndarray,
+    c: float,
+    d: float,
+    band_half_h: float,
+    d_10cm: float,
+    red_boxes: Sequence[tuple[int, int]],
+) -> tuple[float | None, float]:
+    """帯中心付近の輝度プロファイルから 1cm 目盛周期を探索して精密化候補を返す。
+
+    探索範囲は ``d_10cm / 10`` の ±10% に限定し、ボルト列および赤ラベル列を除外した
+    正規化自己相関のピークから周期を求める。整合しない場合は ``(None, best_corr)`` を返す。
+    """
+    h, w = gray.shape[:2]
+    norm = math.hypot(1.0, c)
+    t_est_s = d_10cm / 10.0
+    t_est_x = t_est_s / norm
+    if t_est_x < 6.0:
+        return None, 0.0
+
+    xs = np.arange(w, dtype=np.float64)
+    y_center = c * xs + d
+    half_rows = max(2, min(5, int(round(band_half_h * 0.20))))
+    offsets = np.arange(-half_rows, half_rows + 1, dtype=np.float64)
+
+    ys_sample = np.rint(y_center[None, :] + offsets[:, None]).astype(np.int32)
+    in_bounds = (ys_sample >= 0) & (ys_sample < h)
+    valid_col = np.all(in_bounds, axis=0)
+    if int(np.count_nonzero(valid_col)) < max(80, int(round(t_est_x * 5.0))):
+        return None, 0.0
+
+    ys_clipped = np.clip(ys_sample, 0, h - 1)
+    profiles = gray[ys_clipped, np.arange(w)[None, :]].astype(np.float64)
+
+    # 帯中心の中央値プロファイルから幅の広い暗部（ボルト）のみを除外し、細い 1cm 目盛は残す
+    col_med = np.median(profiles, axis=0)
+    white_level = float(np.percentile(col_med[valid_col], 75))
+    if white_level < 100.0:
+        return None, 0.0
+
+    is_dark = (col_med < white_level * 0.65).astype(np.int8)
+    padded = np.zeros(w + 2, dtype=np.int8)
+    padded[1:-1] = is_dark
+    diff = np.diff(padded)
+    dark_starts = np.flatnonzero(diff == 1)
+    dark_ends = np.flatnonzero(diff == -1)
+
+    min_bolt_w = max(5, int(round(t_est_x * 0.25)))
+    for s_idx, e_idx in zip(dark_starts, dark_ends):
+        if int(e_idx - s_idx) >= min_bolt_w:
+            valid_col[max(0, int(s_idx) - 2) : min(w, int(e_idx) + 2)] = False
+
+    # 赤ラベル列は白抜き数字の模様を含むため除外する
+    for xl, xr in red_boxes:
+        valid_col[max(0, int(xl) - 2) : min(w, int(xr) + 2)] = False
+
+    if int(np.count_nonzero(valid_col)) < max(80, int(round(t_est_x * 5.0))):
+        return None, 0.0
+
+    # 無効列を白地輝度で埋めてから平滑化し、ボルト端の滲みを防ぐ
+    filled = np.where(valid_col[None, :], profiles, white_level)
+    sigma = max(0.8, min(1.5, t_est_x * 0.04))
+    k_g = max(3, int(round(sigma * 6.0)) | 1)
+    smoothed = cv2.GaussianBlur(filled, (k_g, 1), sigmaX=sigma, sigmaY=0.0)
+
+    k_bg = max(11, int(round(t_est_x * 1.5)) | 1)
+    local_bg = cv2.blur(smoothed, (k_bg, 1))
+    sig = (local_bg - smoothed) * valid_col.astype(np.float64)[None, :]
+
+    t_min = t_est_x * 0.90
+    t_max = t_est_x * 1.10
+    lags = np.arange(t_min, t_max + 1e-9, 0.05)
+    if lags.size < 3:
+        return None, 0.0
+
+    min_valid_pairs = max(40, int(round(t_est_x * 3.0)))
+    corrs = np.full(lags.size, -1.0, dtype=np.float64)
+
+    for idx_l, lag in enumerate(lags):
+        lag_f = float(lag)
+        lag_i = int(math.floor(lag_f))
+        frac = lag_f - float(lag_i)
+        n_ov = w - lag_i - 1
+        if n_ov < min_valid_pairs:
+            continue
+
+        pair_valid = (
+            valid_col[:n_ov]
+            & valid_col[lag_i : lag_i + n_ov]
+            & valid_col[lag_i + 1 : lag_i + 1 + n_ov]
+        )
+        if int(np.count_nonzero(pair_valid)) < min_valid_pairs:
+            continue
+
+        s1 = sig[:, :n_ov][:, pair_valid]
+        s2 = (
+            (1.0 - frac) * sig[:, lag_i : lag_i + n_ov][:, pair_valid]
+            + frac * sig[:, lag_i + 1 : lag_i + 1 + n_ov][:, pair_valid]
+        )
+        denom = math.sqrt(float(np.sum(s1 * s1)) * float(np.sum(s2 * s2)))
+        if denom > 1e-12:
+            corrs[idx_l] = float(np.sum(s1 * s2)) / denom
+
+    best_idx = int(np.argmax(corrs))
+    best_corr = float(corrs[best_idx])
+    # 相関が十分に高く、かつ探索範囲の端に張り付いていない局所ピークのみ採用する
+    if best_corr < 0.25 or best_idx == 0 or best_idx == lags.size - 1:
+        return None, max(0.0, best_corr)
+
+    t_tick_s = float(lags[best_idx]) * norm
+    if abs(t_tick_s - t_est_s) / t_est_s > 0.05:
+        return None, best_corr
+
+    return float(t_tick_s), best_corr
+
+
+def auto_tape_scale(
+    img: np.ndarray,
+    *,
+    debug: bool = False,
+) -> dict[str, Any]:
+    """寸法基準画像から巻尺の縮尺 [px/cm] と計測ライン y 座標を自動読み取りする。
+
+    白い巻尺の帯を検出して中心線 ``y = c * x + d`` を当てはめ、帯内部の 10cm ごとの
+    赤ラベル間隔から縮尺を求める。帯中心付近の 1cm 目盛周期が整合する場合は平均をとって
+    精密化する。
+
+    Args:
+        img: 寸法基準の BGR 画像（shape=(H, W, 3), dtype=uint8）。
+        debug: True のとき中間解析情報を ``"debug"`` キーに含めて返す。
+
+    Returns:
+        以下のキーを持つ辞書:
+        - ``px_per_cm``: 推定された縮尺 [px/cm]
+        - ``measure_row_y``: 帯中心線の画像中央 x における y 座標 [px]
+        - ``tape_line``: 帯中心線 ``y = c * x + d`` の係数 ``[c, d]``
+        - ``marks``: 格子に整合した赤ラベル中心 ``[[x, y], ...]`` のリスト
+        - ``n_marks``: 整合した赤ラベル数
+        - ``confidence``: 検出の信頼度（0.0〜1.0）
+        - ``method``: ``"red_labels"`` または ``"red_labels+ticks"``
+
+    Raises:
+        ValueError: 入力画像が BGR 配列でない、または空の場合。
+        RuntimeError: 巻尺の帯または赤ラベル間隔を検出できなかった場合。
+    """
+    if img is None or img.ndim != 3 or img.shape[0] == 0 or img.shape[1] == 0:
+        raise ValueError("入力画像は空でない BGR 画像（shape=(H, W, 3)）である必要があります。")
+
+    h, w = img.shape[:2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    # a. 巻尺の帯を検出し中心線を当てはめる
+    c, d, band_half_h, n_band_inliers, band_mask = _detect_tape_band(hsv)
+    measure_row_y = float(c * (0.5 * float(w)) + d)
+
+    # b. 帯内部の赤ラベル候補を検出する
+    candidates, red_boxes, red_mask_roi = _detect_red_labels(
+        img, hsv, c, d, band_half_h
+    )
+
+    # c. 赤ラベル候補から 10cm 間隔を推定する
+    fit = _estimate_label_spacing(candidates, w, c, d)
+    d_10cm = float(fit["D"])
+    idxs: list[int] = fit["idxs"]
+    marks = sorted(
+        [[float(candidates[i][0]), float(candidates[i][1])] for i in idxs],
+        key=lambda pt: pt[0],
+    )
+    n_marks = len(marks)
+    k_span = int(fit["k_span"])
+    mean_res = float(fit["mean_res"])
+    tol = float(fit["tol"])
+
+    # d. 1cm 目盛周期による精密化（整合する場合のみ平均をとる）
+    tick_period, tick_corr = _refine_with_ticks(
+        gray, c, d, band_half_h, d_10cm, red_boxes
+    )
+    px_per_cm_labels = d_10cm / 10.0
+    if tick_period is not None:
+        px_per_cm = 0.5 * (px_per_cm_labels + tick_period)
+        method = "red_labels+ticks"
+    else:
+        px_per_cm = px_per_cm_labels
+        method = "red_labels"
+
+    # 信頼度（0..1）の算出: 整合ラベル数（2 個時は低め）、残差、格子占有率を総合評価
+    if n_marks >= 4:
+        s_n = 1.0
+    elif n_marks == 3:
+        s_n = 0.85
+    else:
+        s_n = 0.45
+
+    if n_marks >= 3:
+        s_res = max(0.0, 1.0 - mean_res / max(tol, 1e-6))
+    else:
+        s_res = 0.70
+
+    s_fill = float(n_marks) / float(max(1, k_span))
+    confidence = s_n * (0.55 + 0.30 * s_res + 0.15 * s_fill)
+    if method == "red_labels+ticks":
+        confidence += 0.05
+    confidence = float(np.clip(confidence, 0.0, 1.0))
+
+    result: dict[str, Any] = {
+        "px_per_cm": float(px_per_cm),
+        "measure_row_y": measure_row_y,
+        "tape_line": [float(c), float(d)],
+        "marks": marks,
+        "n_marks": int(n_marks),
+        "confidence": confidence,
+        "method": method,
+    }
+    if debug:
+        result["debug"] = {
+            "band_half_h": float(band_half_h),
+            "n_band_inliers": int(n_band_inliers),
+            "n_candidates": len(candidates),
+            "all_candidates": [[float(cx), float(cy)] for cx, cy, _ in candidates],
+            "px_per_cm_labels": float(px_per_cm_labels),
+            "tick_period": tick_period,
+            "tick_corr": float(tick_corr),
+            "mean_residual_px": float(mean_res),
+            "band_mask": band_mask,
+            "red_mask_roi": red_mask_roi,
+        }
+    return result
+
+
 def scale_point(
     pt: Sequence[float],
     src_size: Sequence[int | float],
@@ -721,6 +1330,109 @@ def draw_tape_preview(
     return canvas
 
 
+def draw_auto_tape_preview(
+    img: np.ndarray,
+    result: dict[str, Any],
+) -> np.ndarray:
+    """巻尺自動読み取り結果を重ね描画した確認用画像を生成する。
+
+    帯の中心線、検出した赤ラベル中心の印、10cm ごとの格子線、および縮尺・信頼度などの
+    情報（英語表記）を描画した新しい BGR 画像を返す。
+
+    Args:
+        img: 入力 BGR 画像。
+        result: :func:`auto_tape_scale` の戻り値相当の辞書。
+
+    Returns:
+        結果を描画した新しい BGR 画像。
+    """
+    canvas = img.copy()
+    h, w = canvas.shape[:2]
+
+    px_per_cm = float(result["px_per_cm"])
+    measure_row_y = float(result["measure_row_y"])
+    tape_line = result.get("tape_line", [0.0, measure_row_y])
+    c = float(tape_line[0])
+    d = float(tape_line[1])
+    marks = result.get("marks", [])
+    n_marks = int(result.get("n_marks", len(marks)))
+    confidence = float(result.get("confidence", 0.0))
+    method = str(result.get("method", "red_labels"))
+
+    # 水平の計測ライン（細い黄色）
+    measure_y_i = int(round(measure_row_y))
+    if 0 <= measure_y_i < h:
+        cv2.line(canvas, (0, measure_y_i), (w - 1, measure_y_i), (0, 220, 220), 1)
+
+    # 帯の中心線 y = c * x + d（シアン）
+    pt_left = (0, int(round(d)))
+    pt_right = (w - 1, int(round(c * float(w - 1) + d)))
+    cv2.line(canvas, pt_left, pt_right, (255, 255, 0), 2, cv2.LINE_AA)
+
+    # 10cm ごとの格子線（オレンジ）
+    d_10cm = px_per_cm * 10.0
+    if d_10cm > 1.0:
+        norm = math.hypot(1.0, c)
+        cos_t = 1.0 / norm
+        sin_t = c / norm
+
+        if marks:
+            s_marks = np.array(
+                [float(mx) * cos_t + (float(my) - d) * sin_t for mx, my in marks],
+                dtype=np.float64,
+            )
+            angles = 2.0 * math.pi * (s_marks / d_10cm)
+            phase = math.atan2(
+                float(np.mean(np.sin(angles))), float(np.mean(np.cos(angles)))
+            )
+            s0 = (phase / (2.0 * math.pi)) * d_10cm
+            if s0 < 0.0:
+                s0 += d_10cm
+        else:
+            s0 = 0.0
+
+        tick_half = max(24.0, float(h) * 0.045)
+        nx = -sin_t
+        ny = cos_t
+        max_s = float(w - 1) * norm
+        s_cur = s0
+        while s_cur <= max_s:
+            gx = s_cur * cos_t
+            gy = d + s_cur * sin_t
+            if 0.0 <= gx <= float(w - 1):
+                p_top = (
+                    int(round(gx - tick_half * nx)),
+                    int(round(gy - tick_half * ny)),
+                )
+                p_bot = (
+                    int(round(gx + tick_half * nx)),
+                    int(round(gy + tick_half * ny)),
+                )
+                cv2.line(canvas, p_top, p_bot, (0, 165, 255), 2, cv2.LINE_AA)
+            s_cur += d_10cm
+
+    # 整合した赤ラベル中心のマーカー（緑＋白枠）
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for idx, pt in enumerate(marks):
+        mx_i = int(round(float(pt[0])))
+        my_i = int(round(float(pt[1])))
+        cv2.circle(canvas, (mx_i, my_i), 7, (0, 255, 0), -1)
+        cv2.circle(canvas, (mx_i, my_i), 10, (255, 255, 255), 2)
+        tag = f"M{idx + 1}"
+        tx = max(6, min(w - 60, mx_i - 14))
+        ty = max(24, my_i - 16)
+        cv2.putText(canvas, tag, (tx, ty), font, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(canvas, tag, (tx, ty), font, 0.55, (0, 255, 0), 2, cv2.LINE_AA)
+
+    lines = [
+        f"Auto Tape Scale: {px_per_cm:.3f} px/cm   measure_row_y: {measure_row_y:.1f} px",
+        f"method: {method}   n_marks: {n_marks}   confidence: {confidence:.2f}",
+        f"tape_line: y = {c:+.5f}*x + {d:.1f}",
+    ]
+    _draw_info_box(canvas, lines)
+    return canvas
+
+
 def draw_body_preview(
     frame: np.ndarray,
     cfg: dict[str, Any],
@@ -801,6 +1513,72 @@ def _fit_display_scale(width: int, max_display_width: int = 1600) -> float:
     if width <= 0 or max_display_width <= 0:
         return 1.0
     return min(1.0, float(max_display_width) / float(width))
+
+
+def interactive_auto_tape_confirm(
+    img: np.ndarray,
+    result: dict[str, Any],
+    max_display_width: int = 1600,
+) -> bool:
+    """巻尺自動読み取り結果を表示し、採用・手動切り替え・中止を選択させる。
+
+    Enter キーで自動読み取り結果を採用（``True``）、``c`` キーで手動クリックへ
+    切り替え（``False``）、Esc キーまたはウィンドウクローズで中止（例外送出）する。
+
+    Args:
+        img: 寸法基準の BGR 画像。
+        result: :func:`auto_tape_scale` の戻り値辞書。
+        max_display_width: 表示ウィンドウの最大幅 [px]。
+
+    Returns:
+        採用された場合は ``True``、手動クリックへ切り替える場合は ``False``。
+
+    Raises:
+        RuntimeError: Esc キーまたはウィンドウクローズで中止された場合。
+    """
+    h, w = img.shape[:2]
+    scale = _fit_display_scale(w, max_display_width)
+    preview_full = draw_auto_tape_preview(img, result)
+    if scale < 1.0:
+        disp_w = max(1, int(round(w * scale)))
+        disp_h = max(1, int(round(h * scale)))
+        vis = cv2.resize(preview_full, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
+    else:
+        vis = preview_full
+
+    _draw_info_box(
+        vis,
+        [
+            "Auto tape calibration result - review the detected marks and 10cm grid",
+            "Enter: accept | c: switch to manual click | Esc: cancel",
+        ],
+        origin=(10, max(10, vis.shape[0] - 78)),
+        font_scale=0.55,
+        thickness=1,
+        text_color=(0, 255, 255),
+    )
+
+    win_name = "kickline - Auto Tape Confirm"
+    cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
+    try:
+        while True:
+            cv2.imshow(win_name, vis)
+            key = cv2.waitKey(30) & 0xFF
+            if key == 27:
+                raise RuntimeError("巻尺キャリブレーションがユーザーにより中止されました。")
+            if key in (13, 10):
+                return True
+            if key in (ord("c"), ord("C")):
+                return False
+            if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                raise RuntimeError(
+                    "ウィンドウが閉じられたためキャリブレーションを中止しました。"
+                )
+    finally:
+        try:
+            cv2.destroyWindow(win_name)
+        except cv2.error:
+            pass
 
 
 def interactive_tape(

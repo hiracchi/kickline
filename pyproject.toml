@@ -20,6 +20,7 @@ kickline = "kickline.__main__:main"
 [dependency-groups]
 dev = [
     "pytest",
+    "pyinstaller",
 ]
 
 [tool.hatch.build.targets.wheel]

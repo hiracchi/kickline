@@ -17,11 +17,14 @@ import pandas as pd
 from kickline import __version__
 from kickline.analyze import run_analysis
 from kickline.calibration import (
+    auto_tape_scale,
+    draw_auto_tape_preview,
     draw_body_preview,
     draw_tape_preview,
     estimate_body_centerline,
     estimate_body_centerline_from_image,
     gui_available,
+    interactive_auto_tape_confirm,
     interactive_body_confirm,
     interactive_tape,
     load_reference_image,
@@ -96,7 +99,7 @@ def _build_parser() -> argparse.ArgumentParser:
     calibrate_parser.add_argument(
         "--tape",
         default=None,
-        help='巻尺の 2 点と目盛値 "x1,y1,cm1,x2,y2,cm2"（--image の画像座標）',
+        help='巻尺の指定（"auto" で自動読み取り、または "x1,y1,cm1,x2,y2,cm2" を --image の画像座標で指定。省略時は自動読み取りを試行）',
     )
     calibrate_parser.add_argument(
         "--ref-x",
@@ -107,7 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
     calibrate_parser.add_argument(
         "--no-gui",
         action="store_true",
-        help="GUI ウィンドウを表示せずに実行する（--tape の指定が必要）",
+        help="GUI ウィンドウを表示せずに実行する（--tape 省略時は自動読み取りを使用）",
     )
     calibrate_parser.add_argument(
         "--body-source",
@@ -424,6 +427,42 @@ def _read_video_size_and_frame(video_path: str) -> tuple[int, int, np.ndarray]:
         cap.release()
 
 
+def _scale_auto_tape_result(
+    result: dict[str, Any],
+    src_size: Sequence[int | float],
+    dst_size: Sequence[int | float],
+) -> dict[str, Any]:
+    """巻尺自動読み取り結果（座標・直線・縮尺）を動画解像度へ変換する。"""
+    src_w, src_h = float(src_size[0]), float(src_size[1])
+    dst_w, dst_h = float(dst_size[0]), float(dst_size[1])
+    sx = dst_w / src_w
+    sy = dst_h / src_h
+
+    c_src = float(result["tape_line"][0])
+    d_src = float(result["tape_line"][1])
+    c_dst = c_src * (sy / sx)
+    d_dst = d_src * sy
+
+    _, measure_row_y = scale_point(
+        (0.5 * src_w, float(result["measure_row_y"])),
+        src_size,
+        dst_size,
+    )
+    scale_along = math.hypot(sx, sy * c_src) / math.hypot(1.0, c_src)
+    px_per_cm = float(result["px_per_cm"]) * scale_along
+    marks_dst = [
+        list(scale_point(pt, src_size, dst_size)) for pt in result.get("marks", [])
+    ]
+
+    return {
+        **result,
+        "px_per_cm": float(px_per_cm),
+        "measure_row_y": float(measure_row_y),
+        "tape_line": [float(c_dst), float(d_dst)],
+        "marks": marks_dst,
+    }
+
+
 def _cmd_calibrate(
     image_path: str,
     video_path: str,
@@ -435,21 +474,17 @@ def _cmd_calibrate(
     body_source: str = "image",
 ) -> int:
     """寸法基準画像と走行動画からキャリブレーションを実行し、設定と確認用画像を保存する。"""
-    if no_gui and tape_arg is None:
-        print(
-            'エラー: --no-gui を指定する場合は --tape "x1,y1,cm1,x2,y2,cm2" も指定してください。',
-            file=sys.stderr,
-        )
-        return 1
-
     if ref_x_arg is not None and not math.isfinite(ref_x_arg):
         print("エラー: --ref-x には有限な数値を指定してください。", file=sys.stderr)
         return 1
 
-    needs_gui = (tape_arg is None) or (not no_gui and ref_x_arg is None)
+    tape_is_auto = tape_arg is not None and tape_arg.strip().lower() == "auto"
+    tape_is_omitted = tape_arg is None
+
+    needs_gui = (not no_gui) and (tape_is_omitted or ref_x_arg is None)
     if needs_gui and not gui_available():
         print(
-            '画面を表示できない環境です（SSH 接続など）。--tape "x1,y1,cm1,x2,y2,cm2" と --no-gui を指定して実行してください。',
+            '画面を表示できない環境です（SSH 接続など）。--no-gui（自動読み取り: --tape auto または --tape "x1,y1,cm1,x2,y2,cm2"）を指定して実行してください。',
             file=sys.stderr,
         )
         return 1
@@ -470,16 +505,53 @@ def _cmd_calibrate(
     img_h, img_w = ref_img.shape[:2]
 
     # 1. 巻尺による縮尺と計測ラインの取得
-    try:
-        if tape_arg is not None:
-            p1_img, cm1, p2_img, cm2 = _parse_tape_arg(tape_arg)
-        else:
-            p1_img, p2_img = interactive_tape(ref_img)
-            cm1, cm2 = prompt_tape_cm()
+    auto_result_vid: dict[str, Any] | None = None
+    p1_vid: tuple[float, float] | None = None
+    p2_vid: tuple[float, float] | None = None
+    cm1 = 0.0
+    cm2 = 0.0
 
-        p1_vid = scale_point(p1_img, (img_w, img_h), (vid_w, vid_h))
-        p2_vid = scale_point(p2_img, (img_w, img_h), (vid_w, vid_h))
-        px_per_cm, measure_row_y = tape_scale(p1_vid, p2_vid, cm1, cm2)
+    try:
+        auto_result_img: dict[str, Any] | None = None
+        manual_points: tuple[tuple[float, float], float, tuple[float, float], float] | None = None
+
+        if tape_is_auto or (tape_is_omitted and no_gui):
+            auto_result_img = auto_tape_scale(ref_img)
+        elif tape_arg is not None:
+            manual_points = _parse_tape_arg(tape_arg)
+        else:
+            # GUI モードで --tape 省略時: まず自動読み取りを試み、採用確認または手動切替を行う
+            candidate: dict[str, Any] | None = None
+            try:
+                candidate = auto_tape_scale(ref_img)
+            except RuntimeError as exc:
+                print(
+                    f"巻尺の自動読み取りに失敗しました（{exc}）。手動クリックへ切り替えます。"
+                )
+
+            if candidate is not None:
+                if interactive_auto_tape_confirm(ref_img, candidate):
+                    auto_result_img = candidate
+                else:
+                    print("手動クリックによる巻尺キャリブレーションへ切り替えます。")
+
+            if auto_result_img is None:
+                p1_img, p2_img = interactive_tape(ref_img)
+                cm1_in, cm2_in = prompt_tape_cm()
+                manual_points = (p1_img, cm1_in, p2_img, cm2_in)
+
+        if auto_result_img is not None:
+            auto_result_vid = _scale_auto_tape_result(
+                auto_result_img, (img_w, img_h), (vid_w, vid_h)
+            )
+            px_per_cm = float(auto_result_vid["px_per_cm"])
+            measure_row_y = float(auto_result_vid["measure_row_y"])
+        else:
+            assert manual_points is not None
+            p1_img, cm1, p2_img, cm2 = manual_points
+            p1_vid = scale_point(p1_img, (img_w, img_h), (vid_w, vid_h))
+            p2_vid = scale_point(p2_img, (img_w, img_h), (vid_w, vid_h))
+            px_per_cm, measure_row_y = tape_scale(p1_vid, p2_vid, cm1, cm2)
     except (ValueError, RuntimeError) as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
@@ -568,9 +640,13 @@ def _cmd_calibrate(
         preview_path = (
             Path(preview_dir) if preview_dir is not None else Path(config_path).parent
         )
-        tape_preview = draw_tape_preview(
-            ref_img_resized, p1_vid, p2_vid, cm1, cm2, px_per_cm
-        )
+        if auto_result_vid is not None:
+            tape_preview = draw_auto_tape_preview(ref_img_resized, auto_result_vid)
+        else:
+            assert p1_vid is not None and p2_vid is not None
+            tape_preview = draw_tape_preview(
+                ref_img_resized, p1_vid, p2_vid, cm1, cm2, px_per_cm
+            )
         body_preview = draw_body_preview(body_base_frame, cfg, est_for_preview)
 
         tape_preview_path = preview_path / "calib_tape.png"
@@ -587,6 +663,14 @@ def _cmd_calibrate(
     print(f"  動画解像度: {vid_w} x {vid_h}")
     print(f"  縮尺 (px_per_cm): {px_per_cm:.3f} px/cm")
     print(f"  計測ライン (measure_row_y): {measure_row_y:.1f} px")
+    if auto_result_vid is not None:
+        print(
+            f"  巻尺検出: method={auto_result_vid['method']}"
+            f", n_marks={auto_result_vid['n_marks']}"
+            f", confidence={auto_result_vid['confidence']:.2f}"
+        )
+    else:
+        print("  巻尺検出: method=manual")
     print(f"  車体中心基準 (ref_x): {ref_x:.1f} px（推定元: {body_source}）")
     print(f"  車体中点のばらつき (spread_px): {spread_str}")
     print(f"  設定ファイル保存先: {config_path}")

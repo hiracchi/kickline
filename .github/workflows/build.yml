@@ -1,0 +1,64 @@
+name: Build Executables
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: kickline-windows-x64
+            output_path: dist/kickline.exe
+            shell: pwsh
+          - os: macos-latest
+            artifact_name: kickline-macos-arm64
+            output_path: dist/kickline-arm64
+            shell: bash
+          - os: macos-15-intel
+            artifact_name: kickline-macos-x86_64
+            output_path: dist/kickline-x86_64
+            shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Run tests
+        run: uv run pytest -q
+
+      - name: Build Windows executable
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: scripts\build_windows.bat
+
+      - name: Build macOS executable
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/build_macos.sh
+
+      - name: Smoke test (--version)
+        shell: ${{ matrix.shell }}
+        run: ./${{ matrix.output_path }} --version
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.output_path }}
+          if-no-files-found: error
