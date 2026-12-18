@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import sys
 from typing import Any
+import unicodedata
 
 import cv2
 import numpy as np
@@ -299,6 +300,13 @@ def _cmd_detect_test(
     return 0
 
 
+def default_out_dir(video_path: Path) -> Path:
+    """入力動画パスから analyze の既定出力先ディレクトリパスを生成する。"""
+    # macOS 由来の NFD ファイル名でも Linux/Windows から開きやすいよう NFC に正規化する
+    folder_name = unicodedata.normalize("NFC", f"{video_path.stem}_result")
+    return video_path.parent / folder_name
+
+
 def _cmd_analyze(
     video_path: str,
     config_path: str | None,
@@ -324,7 +332,7 @@ def _cmd_analyze(
         return 1
 
     if out_dir is None:
-        out_path = resolved_video.parent / f"{resolved_video.stem}_result"
+        out_path = default_out_dir(resolved_video)
     else:
         out_path = Path(out_dir)
 

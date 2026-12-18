@@ -11,3 +11,6 @@ build/
 dist/
 # 解析結果
 *_result/
+
+# 個別環境のキャリブレーション結果
+config.json
