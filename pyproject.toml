@@ -12,6 +12,7 @@ dependencies = [
     "numpy",
     "pandas",
     "matplotlib",
+    "imageio-ffmpeg",
 ]
 
 [project.scripts]

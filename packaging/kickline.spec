@@ -2,8 +2,14 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+
 SPEC_DIR = Path(SPECPATH).resolve()
 ROOT_DIR = SPEC_DIR.parent
+
+# imageio-ffmpeg が同梱する ffmpeg 実行ファイル（imageio_ffmpeg/binaries/ 以下）を含める。
+IMAGEIO_FFMPEG_DATAS = collect_data_files("imageio_ffmpeg", include_py_files=False)
+IMAGEIO_FFMPEG_BINARIES = collect_dynamic_libs("imageio_ffmpeg")
 
 # matplotlib は Agg バックエンドのみ使用するため、不要な GUI バックエンド等を除外してサイズを抑える。
 # OpenCV (cv2) はキャリブレーションで cv2.imshow を使うため丸ごと含める。
@@ -36,10 +42,11 @@ EXCLUDES = [
 a = Analysis(
     [str(SPEC_DIR / "entry.py")],
     pathex=[str(ROOT_DIR / "src")],
-    binaries=[],
-    datas=[],
+    binaries=IMAGEIO_FFMPEG_BINARIES,
+    datas=IMAGEIO_FFMPEG_DATAS,
     hiddenimports=[
         "matplotlib.backends.backend_agg",
+        "imageio_ffmpeg",
     ],
     hookspath=[],
     hooksconfig={

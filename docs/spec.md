@@ -97,9 +97,16 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 - `offset_timeseries.png`：横ズレの時系列（区間の境界線付き）
 - `offset_histogram.png`：区間ごとのヒストグラム
 
-### 7.4 確認用動画（任意、`--debug-video`）
+### 7.4 HUD 動画・確認用動画（任意、`--hud` / `--debug-video`）
 
-- 検出した白線、計測ライン、基準線、数値を重ねて描画した動画
+- **`hud.mp4`（`--hud`）**：解析結果を走行動画に重ねて描画した HUD 動画。H.264（`libx264` / `yuv420p`）形式、音声なし、元のキャリブレーション解像度で出力する（`imageio-ffmpeg` が利用できない場合は OpenCV の `mp4v` にフォールバック）。映像上の文字は英語（ASCII、`FONT_HERSHEY_SIMPLEX`、黒縁取り付き）で以下の項目を表示する：
+  - **a. 定規**：計測ライン（`y = measure_row_y`）に沿って半透明帯を敷き、画面内に収まる全範囲に 1cm ごとの短い目盛と 5cm ごとの長い目盛・数値ラベル（`+5`, `0`, `-5`, ...）を描画（`0` は強調）。目盛位置は `x = ref_x - v * px_per_cm` に対応し、白線が乗っている目盛の値が表示される横ズレ値と一致する。
+  - **b. 区分マーカー**：`tire_width_cm` と `bins_tire` の設定値に従い、各境界位置（既定は ±1 本・±2 本）に色付きの縦マーカーとラベル（`+1T`, `-2T` 等）を描画する。`|v| < 1` 本：緑、1〜2 本：黄、2 本以上：赤の境界を示す。
+  - **c. 基準線と白線**：車体中心線（シアン、`body_centerline` の 2 点を通る線）と、検出した白線の中心線（マゼンタ）および左右端（中心線を ±`width_px/2` 平行移動した細線）。マスク多角形は描画しない。
+  - **d. ズレの矢印**：計測ライン上で `ref_x` から白線中心 `x` への矢印と数値ラベル（例：`+3.2 cm / +0.32 T`）。矢印とラベルの色は区分（緑/黄/赤）に従う。
+  - **e. 状態パネル（左上、半透明黒背景）**：時刻・フレーム番号（`t=... s  frame=...`）、区間（`section: ...`、非 ASCII 区間名は `section 1` のように番号表示）、角度概算（`angle: +2.4 deg (approx)`）、信頼度（`conf: 0.95`）。未検出フレームでは大きく `LOST` を表示し、ズレ表示は直前値を薄く控えめに表示（直前値がなければ非表示）。
+  - **f. ミニグラフ（右下、半透明黒背景、約 360×140px）**：直近 5 秒間の横ズレ推移（単一パス時は同じ窓幅の「過去のみの移動中央値」で平滑化を近似）。縦軸は `±(2.5 * tire_width_cm)` 程度（`bins_tire` に連動）で固定し、`0` および区分境界（既定は ±1T, ±2T）に横線、現在値に点を描画。未検出区間は線を途切れさせる。
+- **`debug.mp4`（`--debug-video`）**：検出した白線、計測ライン、基準線、マスク領域、基本数値を重ねて描画した確認用動画（H.264、音声なし）。
 
 ## 8. 設定ファイル（`config.json`）
 
@@ -133,7 +140,7 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 
 - 対象 OS：Windows 11 と macOS
 - 開発言語：Python 3.14（`.python-version` で固定）
-- ライブラリ：opencv-python、numpy、pandas、matplotlib
+- ライブラリ：opencv-python、numpy、pandas、matplotlib、imageio-ffmpeg
 - 開発時の環境は uv（`.venv`）で管理する。
 - 配布：PyInstaller はビルドした OS 用しか作れないため、Windows 用の exe は Windows で、macOS 用のアプリは Mac でビルドする（利用者の PC に Python は不要）。macOS では Apple Silicon と Intel で別ビルドが必要であり、未署名アプリは初回起動時に右クリック→「開く」が必要になる。
 - 画面のない環境（SSH 接続など）では、キャリブレーションを `--no-gui`（自動読み取り、`--tape auto` 指定可）または `--tape "x1,y1,cm1,x2,y2,cm2" --no-gui` で実行する。
@@ -142,7 +149,7 @@ CSV とグラフで出力する。最終的には Windows 11 上で exe とし�
 
 ```
 kickline calibrate --image 寸法基準.png --video 走行.MP4 --config config.json
-kickline analyze   --video 走行.MP4 --config config.json [--debug-video]
+kickline analyze   --video 走行.MP4 --config config.json [--hud] [--debug-video]
 ```
 
 ## 11. 構成案
@@ -157,6 +164,9 @@ for_yokoi/
     ├── io_utils.py      # 動画の読み込み（Unicode のパス対策）
     ├── calibration.py   # 縮尺・車体中心線
     ├── detect.py        # 白線の検出と直線の当てはめ
+    ├── hud.py           # HUD オーバーレイ描画
+    ├── video_writer.py  # H.264 動画の書き出し
+    ├── analyze.py       # 動画全体の解析オーケストレーション
     ├── sections.py      # 区間の判定
     └── report.py        # CSV・図の出力
 ```

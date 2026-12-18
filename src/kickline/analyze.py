@@ -5,18 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable
 import os
 from pathlib import Path
-import shutil
-import tempfile
 from typing import Any
 
-import cv2
 import numpy as np
 import pandas as pd
 
 from kickline.detect import LineResult, detect_line, draw_overlay, measure
+from kickline.hud import HudRenderer
 from kickline.io_utils import open_video, video_info
 from kickline.report import summarize, write_outputs
-from kickline.sections import compute_sections, section_of
+from kickline.sections import Section, compute_sections, section_of
+from kickline.video_writer import H264Writer
 
 _FRAMES_COLUMNS: list[str] = [
     "frame",
@@ -34,38 +33,68 @@ _FRAMES_COLUMNS: list[str] = [
 _MAX_CONSECUTIVE_FAILURES = 15
 
 
+def _provisional_section(
+    frame_idx: int,
+    time_s: float,
+    cfg: dict[str, Any],
+    pre_sections: list[Section] | None,
+) -> str:
+    """単一パス中の HUD 描画用に、現在フレームの暫定区間名を返す。"""
+    if pre_sections is not None:
+        return section_of(frame_idx, pre_sections)
+    sec_cfg = cfg.get("section", {})
+    mode = sec_cfg.get("mode", "whole")
+    if mode == "whole":
+        return "全体"
+    if mode == "manual":
+        for item in sec_cfg.get("manual", []):
+            if isinstance(item, dict) and float(item["start_s"]) <= time_s < float(item["end_s"]):
+                return str(item["name"])
+    return ""
+
+
 def run_analysis(
     video_path: str | os.PathLike[str],
     cfg: dict[str, Any],
     out_dir: str | os.PathLike[str],
     debug_video: bool = False,
     progress: Callable[[int, int], None] | None = None,
+    hud_video: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """動画全体を先頭から解析し、CSV・グラフ（および任意で確認用動画）を出力する。
+    """動画全体を先頭から解析し、CSV・グラフ（および任意で確認用・HUD 動画）を出力する。
+
+    Note:
+        ``frames_df`` の ``offset_cm_smooth`` は全フレーム解析後に中央寄せの移動中央値で
+        算出されるが、``hud_video=True`` 時の HUD 動画（``hud.mp4``）のミニグラフでは
+        単一パスで描画できるよう、同じ窓幅（``detection.smooth_window``）による
+        「過去のみの移動中央値」で平滑化値を近似する（未来フレームは使用しない）。
 
     Args:
         video_path: 走行動画ファイルのパス。
         cfg: 設定辞書。
         out_dir: 出力先ディレクトリパス。
-        debug_video: True の場合、検出結果を重畳した確認用動画 ``debug.mp4`` を出力する。
+        debug_video: True の場合、検出結果を重畳した確認用動画 ``debug.mp4`` を
+            H.264 形式で出力する。
         progress: 進捗通知コールバック ``progress(done, total)``。
             100 フレームごとと全フレーム処理完了時に呼ばれる。
+        hud_video: True の場合、定規・区分マーカー・状態パネル・ミニグラフを重ねた
+            HUD 動画 ``hud.mp4`` を H.264 形式で出力する。
 
     Returns:
         ``(frames_df, summary_df)`` のタプル。
 
     Raises:
         FileNotFoundError: 動画ファイルが見つからない場合。
-        RuntimeError: 動画の読み込みや確認用動画の書き出しに失敗した場合。
+        RuntimeError: 動画の読み込みや動画の書き出しに失敗した場合。
         ValueError: 区間設定などのパラメータが不正な場合。
         NotImplementedError: 未実装の区間モード（``green`` など）が指定された場合。
     """
     cap = open_video(video_path)
     out_path = Path(out_dir)
 
-    writer: cv2.VideoWriter | None = None
-    tmp_dir: Path | None = None
-    tmp_video_path: Path | None = None
+    debug_writer: H264Writer | None = None
+    hud_writer: H264Writer | None = None
+    hud_renderer: HudRenderer | None = None
     completed = False
 
     try:
@@ -74,8 +103,9 @@ def run_analysis(
         fps = float(info["fps"])
 
         # 設定の不備（未対応モードや不正な手動区間など）を解析前に検知する
+        pre_sections: list[Section] | None = None
         if expected_frame_count > 0:
-            compute_sections(cfg, expected_frame_count, fps)
+            pre_sections = compute_sections(cfg, expected_frame_count, fps)
         else:
             mode = cfg.get("section", {}).get("mode", "whole")
             if mode == "green":
@@ -94,18 +124,16 @@ def run_analysis(
         )
         out_w, out_h = int(cal_size[0]), int(cal_size[1])
 
+        writer_fps = fps if fps > 0 else 30.0
         if debug_video:
-            writer_fps = fps if fps > 0 else 30.0
-            tmp_dir = Path(tempfile.mkdtemp(prefix="kickline_debug_"))
-            tmp_video_path = tmp_dir / "debug.mp4"
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            writer = cv2.VideoWriter(
-                str(tmp_video_path), fourcc, writer_fps, (out_w, out_h)
+            debug_writer = H264Writer(
+                out_path / "debug.mp4", writer_fps, (out_w, out_h)
             )
-            if not writer.isOpened():
-                raise RuntimeError(
-                    f"確認用動画のライターを開けませんでした: {tmp_video_path}"
-                )
+        if hud_video:
+            hud_writer = H264Writer(
+                out_path / "hud.mp4", writer_fps, (out_w, out_h)
+            )
+            hud_renderer = HudRenderer(cfg, writer_fps)
 
         prev: LineResult | None = None
         consecutive_failures = 0
@@ -160,28 +188,35 @@ def run_analysis(
                 offset_tire = np.nan
                 angle_deg = np.nan
 
-            records.append(
-                {
-                    "frame": frame_idx,
-                    "time_s": time_s,
-                    "section": "",
-                    "line_x_px": line_x_px,
-                    "offset_cm": offset_cm,
-                    "offset_tire": offset_tire,
-                    "angle_deg": angle_deg,
-                    "offset_cm_smooth": np.nan,
-                    "confidence": float(result.confidence),
-                    "detected": 1 if detected else 0,
-                }
-            )
+            record: dict[str, Any] = {
+                "frame": frame_idx,
+                "time_s": time_s,
+                "section": "",
+                "line_x_px": line_x_px,
+                "offset_cm": offset_cm,
+                "offset_tire": offset_tire,
+                "angle_deg": angle_deg,
+                "offset_cm_smooth": np.nan,
+                "confidence": float(result.confidence),
+                "detected": 1 if detected else 0,
+            }
+            records.append(record)
 
-            if writer is not None:
+            if debug_writer is not None:
                 overlay = draw_overlay(
                     frame, result, cfg, info={**measured, "frame": frame_idx}
                 )
-                if overlay.shape[1] != out_w or overlay.shape[0] != out_h:
-                    overlay = cv2.resize(overlay, (out_w, out_h))
-                writer.write(overlay)
+                debug_writer.write(overlay)
+
+            if hud_writer is not None and hud_renderer is not None:
+                hud_row = {
+                    **record,
+                    "section": _provisional_section(
+                        frame_idx, time_s, cfg, pre_sections
+                    ),
+                }
+                hud_frame = hud_renderer.render(frame, result, measured, hud_row)
+                hud_writer.write(hud_frame)
 
             frame_idx += 1
             if progress is not None and frame_idx % 100 == 0:
@@ -218,11 +253,9 @@ def run_analysis(
         completed = True
     finally:
         cap.release()
-        if writer is not None:
-            writer.release()
-            if completed and tmp_video_path is not None and tmp_video_path.exists():
-                shutil.move(str(tmp_video_path), str(out_path / "debug.mp4"))
-        if tmp_dir is not None:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if debug_writer is not None:
+            debug_writer.close(commit=completed)
+        if hud_writer is not None:
+            hud_writer.close(commit=completed)
 
     return frames_df, summary_df

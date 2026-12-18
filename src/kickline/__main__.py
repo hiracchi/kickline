@@ -149,6 +149,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="検出結果を重畳した確認用動画を出力する",
     )
+    analyze_parser.add_argument(
+        "--hud",
+        action="store_true",
+        help="HUD を重ねた動画 hud.mp4 を出力する",
+    )
 
     # detect-test サブコマンド
     detect_test_parser = subparsers.add_parser(
@@ -299,8 +304,9 @@ def _cmd_analyze(
     config_path: str | None,
     out_dir: str | None,
     debug_video: bool,
+    hud_video: bool = False,
 ) -> int:
-    """走行動画全体を解析し、CSV・グラフ（および任意で確認用動画）を出力する。"""
+    """走行動画全体を解析し、CSV・グラフ（および任意で確認用・HUD 動画）を出力する。"""
     try:
         cfg = (
             load_config(config_path)
@@ -331,6 +337,7 @@ def _cmd_analyze(
             cfg=cfg,
             out_dir=out_path,
             debug_video=debug_video,
+            hud_video=hud_video,
             progress=_on_progress,
         )
     except (
@@ -691,7 +698,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_detect_test(args.video, args.config, args.frames, args.out)
 
     if args.command == "analyze":
-        return _cmd_analyze(args.video, args.config, args.out, args.debug_video)
+        return _cmd_analyze(
+            args.video, args.config, args.out, args.debug_video, args.hud
+        )
 
     if args.command == "calibrate":
         return _cmd_calibrate(
